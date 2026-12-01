@@ -35,3 +35,4 @@ benchmarks/corpora/vegeta-ethereum/**/native-execution/
 *~
 evaluation/vegeta/wasmd-pprof/*.pprof
 benchmarks/cosmos-wasmd-blockstm-s3/wasmd-blockstm-s3
+mw-paper-primary-initial-compact.tar.gz
