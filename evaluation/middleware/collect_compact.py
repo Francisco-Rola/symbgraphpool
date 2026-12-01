@@ -35,8 +35,14 @@ with tarfile.open(archive, 'w:gz') as tar:
     tar.add(output, arcname=output.name)
     for path in sorted(root.glob('*.csv')):
         tar.add(path, arcname=path.name)
-    for name in ('design.txt', 'binary.sha256', 'inputs.sha256', 'datasets.txt', 'profiles.sha256'):
+    for name in ('design.txt', 'binary.sha256', 'inputs.sha256', 'datasets.txt', 'profiles.sha256', 'environment.txt'):
         if (root / name).is_file():
             tar.add(root / name, arcname=name)
+    # Isolated process peak RSS and resource usage, not graph heap size.
+    for phase in ('timing', 'pairs'):
+        for path in sorted((root / phase).rglob('*.resource.txt')):
+            tar.add(path, arcname=str(path.relative_to(root)))
+        for path in sorted((root / phase).rglob('resource-usage.csv')):
+            tar.add(path, arcname=str(path.relative_to(root)))
 print(f'Extracted {count} records from {len(paths)} files')
 print(f'Archive: {archive.resolve()} ({archive.stat().st_size/1024:.1f} KB)')

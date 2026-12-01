@@ -252,8 +252,17 @@ impl From<AdaptivePlanningConfig> for PlanningSnapshot {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+struct ProfileGraphStats {
+    vertices: usize,
+    edges: usize,
+    artifact_json_bytes: usize,
+}
+
 #[derive(Debug, Serialize)]
 struct PlanResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_graph_stats: Option<ProfileGraphStats>,
     transaction_count: usize,
     component_count: usize,
     candidate_edges: usize,
@@ -361,6 +370,7 @@ struct RecentEconomics {
 
 struct SchedulerState {
     profile_graph: ProfileGraph,
+    profile_graph_stats: Option<ProfileGraphStats>,
     prepared_candidate_builder: PreparedCandidateGraphBuilder,
     profile_lookup: BTreeMap<String, BTreeMap<String, ProfileId>>,
     instances: BTreeMap<String, InstanceId>,
@@ -411,6 +421,17 @@ impl SchedulerState {
 
         let artifact = ProfileGraphArtifact::compile(all_profiles, &EdgeBuildConfig::default())
             .map_err(|error| error.to_string())?;
+        // Offline artifact size, not heap consumption. Only diagnostic runs pay for encoding.
+        let profile_graph_stats = if dependency_diagnostics {
+            Some(ProfileGraphStats {
+                vertices: artifact.profiles.len(),
+                edges: artifact.edges.len(),
+                artifact_json_bytes: serde_json::to_vec(&artifact)
+                    .map_err(|error| error.to_string())?.len(),
+            })
+        } else {
+            None
+        };
         let profile_graph = ProfileGraph::load(artifact, GraphLoadConfig::default())
             .map_err(|error| error.to_string())?;
 
@@ -443,6 +464,7 @@ impl SchedulerState {
 
         Ok(Self {
             profile_graph,
+            profile_graph_stats,
             prepared_candidate_builder,
             profile_lookup,
             instances: BTreeMap::new(),
@@ -764,6 +786,7 @@ impl SchedulerState {
         let levels = parent_levels(parent_count, &dependencies)?;
         timings.finalize_nanos = nanos_u64(started.elapsed());
         let response = PlanResponse {
+            profile_graph_stats: self.profile_graph_stats,
             transaction_count: parent_count,
             component_count,
             candidate_edges: graph.physical_edge_count(),

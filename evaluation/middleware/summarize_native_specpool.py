@@ -57,6 +57,16 @@ def summarize(rows, mode):
         if any(measured) and not all(measured): raise ValueError('partial diagnostics')
         tp,fp,fn=(total(k) for k in ('schedule_tp','schedule_fp','schedule_fn'))
         out.update(schedule_tp=tp if all(measured) else None,schedule_fp=fp if all(measured) else None,schedule_fn=fn if all(measured) else None,schedule_precision=safe_ratio(tp,tp+fp) if all(measured) else None,schedule_recall=safe_ratio(tp,tp+fn) if all(measured) else None)
+        # Only the no-feedback pair-diagnostic run evaluates the history-only predictor.
+        history = [r for r in rs if r.get('history_measured', False)]
+        if history and len(history) != len(rs): raise ValueError('partial history diagnostics')
+        for suffix, subset in [('', history), ('_warm', [r for r in history if r['block_number']>1])]:
+            htp,hfp,hfn=(sum(r.get(k,0) for r in subset) for k in ('history_tp','history_fp','history_fn'))
+            out.update({f'history_tp{suffix}':htp if subset else None, f'history_fp{suffix}':hfp if subset else None,
+                        f'history_fn{suffix}':hfn if subset else None,
+                        f'history_precision{suffix}':safe_ratio(htp,htp+hfp) if subset else None,
+                        f'history_recall{suffix}':safe_ratio(htp,htp+hfn) if subset else None,
+                        f'history_hit_fraction{suffix}':safe_ratio(sum(r.get('history_hits',0) for r in subset),sum(r['transactions'] for r in subset)) if subset else None})
         yield out
 
 def main():

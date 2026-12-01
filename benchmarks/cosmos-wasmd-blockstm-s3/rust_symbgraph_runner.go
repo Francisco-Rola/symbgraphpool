@@ -770,6 +770,18 @@ func (r *RustSymbGraphRunner) Run(ctx context.Context, ms storetypes.MultiStore,
 	if os.Getenv("BEACON_SCHEDULE_PAIR_DIAGNOSTICS") == "1" {
 		diag.SchedulePairsMeasured = true
 		diag.ScheduleTP, diag.ScheduleFP, diag.ScheduleFN = rustSchedulePairCounts(plan, finalTrackers)
+		// Diagnostic only; past canonical footprints never influence BEACON's actual execution.
+		if os.Getenv("BEACON_HISTORY_DIAGNOSTICS") == "1" && r.plannerMode == "no-feedback" && r.bridge != nil {
+			historical, hits, err := r.bridge.history.predict(r.block)
+			if err != nil {
+				return nil, err
+			}
+			diag.HistoryMeasured, diag.HistoryHits = true, hits
+			diag.HistoryTP, diag.HistoryFP, diag.HistoryFN = rustSchedulePairCounts(historical, finalTrackers)
+			if err := r.bridge.history.observe(r.block, finalTrackers); err != nil {
+				return nil, err
+			}
+		}
 	}
 	// Legacy experiments retain the oracle by default. The matched native
 	// experiment disables it for ALL timed strategies, and enables it in the

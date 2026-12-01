@@ -116,7 +116,14 @@ type rustPlanningSnapshot struct {
 	SofteningMinConfidence                 float64 `json:"softening_min_confidence"`
 }
 
+type rustProfileGraphStats struct {
+	Vertices          int `json:"vertices"`
+	Edges             int `json:"edges"`
+	ArtifactJSONBytes int `json:"artifact_json_bytes"`
+}
+
 type rustPlanResponse struct {
+	ProfileGraphStats                   *rustProfileGraphStats      `json:"profile_graph_stats,omitempty"`
 	ControlGroups                       []int                       `json:"-"`
 	TransactionCount                    int                         `json:"transaction_count"`
 	ComponentCount                      int                         `json:"component_count"`
@@ -430,6 +437,7 @@ func buildRustPlanRequest(block ExecutionBlock, estimatedCosts []uint32, profile
 }
 
 type RustSymbGraphBridge struct {
+	history  middlewareHistoryPredictor
 	ffi      rustSchedulerFFI
 	profiles map[rustSymbolicProfileKey]struct{}
 }

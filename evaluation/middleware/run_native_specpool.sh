@@ -13,11 +13,19 @@ BLOCKS="${BLOCKS_OVERRIDE:-$DEF_BLOCKS}"; TX="${TX_OVERRIDE:-$DEF_TX}"; SAMPLES=
 OUT="${OUT:-$ROOT/benchmark-results/middleware-native-$(date -u +%Y%m%dT%H%M%SZ)}"
 OUT="$(realpath -m "$OUT")"; [[ ! -e "$OUT" ]] || { echo "Choose a fresh OUT: $OUT" >&2; exit 2; }
 mkdir -p "$OUT/inputs"
+# Record provenance even for preparation-only runs. Resource logs stay outside timings.
+{
+ git rev-parse HEAD
+ git status --porcelain
+ uname -a
+ command -v lscpu >/dev/null && lscpu || true
+} > "$OUT/environment.txt"
+
 MODES="${MODES:-contract-reuse symbolic no-feedback no-prediction serial-reuse concrete-discovery}"
 for m in $MODES; do case "$m" in contract-reuse|symbolic|no-feedback|no-prediction|serial-reuse|concrete-discovery|adaptive-reuse) ;; *) echo "Unknown mode $m" >&2; exit 2;; esac; done
 [[ " $MODES " == *" contract-reuse "* && " $MODES " == *" symbolic "* ]] || { echo 'Both primary variants required' >&2; exit 2; }
 export PAPER_EVAL_OVERWRITE=0 EVAL_WASMD_REUSE_ISOLATED_PARTS=0 PAPER_EVAL_RESOURCE_ACCOUNTING=1
-export BEACON_SCHEDULE_PAIR_DIAGNOSTICS=0
+export BEACON_SCHEDULE_PAIR_DIAGNOSTICS=0 BEACON_HISTORY_DIAGNOSTICS=0
 export BEACON_HINDSIGHT_ORACLE="${BEACON_HINDSIGHT_ORACLE:-0}"
 unset EVAL_WASMD_SOURCE_CORPUS EVAL_WASMD_VEGETA_DATASET_TAG
 # Generate each input once, shared byte-for-byte by all variants.
@@ -29,6 +37,8 @@ case "$PROFILE_VARIANT" in original|audited) ;; *) echo 'Unknown NativeMix profi
 CONFLICTLAB_ONLY="${MW_CONFLICTLAB_ONLY:-0}"
 CL_LANES="${MW_CL_LANES:-1 4 16 64 $TX}"
 CL_WORK="${MW_CL_WORK_ITERATIONS:-131072}"
+CL_STORAGE_ROUNDS="${MW_CL_STORAGE_ROUNDS:-3}"
+[[ "$CL_STORAGE_ROUNDS" =~ ^[0-9]+$ ]] || { echo "Invalid storage rounds" >&2; exit 2; }
 [[ "$CONFLICTLAB_ONLY" =~ ^[01]$ && "$NATIVE_MIX_ONLY" =~ ^[01]$ ]] || { echo 'Workload selectors must be 0 or 1' >&2; exit 2; }
 [[ "$CONFLICTLAB_ONLY" != 1 || "$NATIVE_MIX_ONLY" != 1 ]] || { echo 'Conflicting workload selectors' >&2; exit 2; }
 read -r -a cl_lanes <<< "$CL_LANES"
@@ -49,7 +59,7 @@ for lanes in $(printf '%s\n' "${cl_lanes[@]}" | awk -v n="$TX" '$1<=n&&!seen[$1]
   DATASETS+=("$name")
   # Keep the generator tag constant across compute intensities so tx hashes,
   # accounts, senders, storage operations and profiles do not change.
-  python3 evaluation/workloads/generate_conflictlab.py --output-dir "$OUT/inputs/$name" --blocks "$BLOCKS" --transactions "$TX" --lanes "$lanes" --work-iterations "$work" --storage-rounds 3 --tag "$tag"
+  python3 evaluation/workloads/generate_conflictlab.py --output-dir "$OUT/inputs/$name" --blocks "$BLOCKS" --transactions "$TX" --lanes "$lanes" --work-iterations "$work" --storage-rounds "$CL_STORAGE_ROUNDS" --tag "$tag"
  done
 done
 if [[ "$CONFLICTLAB_ONLY" != 1 ]]; then
@@ -74,8 +84,8 @@ printf '%s\n' "${DATASETS[@]}" > "$OUT/datasets.txt"
 printf 'blocks=%s\ntransactions=%s\nsamples=%s\nworkers=%s\nmodes=%s\ntiming_oracle=%s\nlegacy_feedback=%s\nverify_sparse_feedback=%s\n' "$BLOCKS" "$TX" "$SAMPLES" "$WORKERS" "$MODES" "$BEACON_HINDSIGHT_ORACLE" "${BEACON_LEGACY_PROFILE_FEEDBACK:-0}" "${BEACON_VERIFY_SPARSE_FEEDBACK:-0}" > "$OUT/design.txt"
 printf 'disable_indexed_predicates=%s\nverify_indexed_predicates=%s\n' "${BEACON_DISABLE_INDEXED_PREDICATES:-0}" "${BEACON_VERIFY_INDEXED_PREDICATES:-0}" >> "$OUT/design.txt"
 printf 'native_mix_only=%s\nnative_mix_profile_variant=%s\n' "$NATIVE_MIX_ONLY" "$PROFILE_VARIANT" >> "$OUT/design.txt"
-printf 'conflictlab_only=%s\nconflictlab_lanes=%s\nconflictlab_work_iterations=%s\nconflictlab_storage_rounds=3\n' "$CONFLICTLAB_ONLY" "$CL_LANES" "$CL_WORK" >> "$OUT/design.txt"
-printf 'replay_diagnostics=%s\n' "${BEACON_REPLAY_DIAGNOSTICS:-0}" >> "$OUT/design.txt"
+printf 'conflictlab_only=%s\nconflictlab_lanes=%s\nconflictlab_work_iterations=%s\nconflictlab_storage_rounds=%s\n' "$CONFLICTLAB_ONLY" "$CL_LANES" "$CL_WORK" "$CL_STORAGE_ROUNDS" >> "$OUT/design.txt"
+printf 'replay_diagnostics=%s\nhistory_diagnostics=%s\npair_modes=%s\n' "${BEACON_REPLAY_DIAGNOSTICS:-0}" "${MW_HISTORY_DIAGNOSTICS:-0}" "${MW_PAIR_MODES:-contract-reuse symbolic}" >> "$OUT/design.txt"
 if [[ "$PAPER_EVAL_PROFILE" == paper && "${BEACON_REPLAY_DIAGNOSTICS:-0}" == 1 ]]; then echo 'Disable replay diagnostics for publication timing.' >&2; exit 2; fi
 if [[ "$PAPER_EVAL_PROFILE" == paper && "${BEACON_VERIFY_INDEXED_PREDICATES:-0}" == 1 ]]; then echo 'Disable indexed differential checks for paper timing.' >&2; exit 2; fi
 if [[ "${PREPARE_ONLY:-0}" == 1 ]]; then echo "Prepared inputs: $OUT"; exit 0; fi
@@ -89,6 +99,7 @@ BIN="$OUT/wasmd-scheduler-eval"
 ITER_PER_NS="${ITER_PER_NS:-$($BIN --calibrate-only | tail -1)}"
 export EVAL_WASMD_BUILD=0
 sha256sum "$BIN" > "$OUT/binary.sha256"
+{ rustc --version; (cd benchmarks/cosmos-wasmd-blockstm-s3 && GOTOOLCHAIN="${PAPER_EVAL_GO_TOOLCHAIN:-auto}" go version); } >> "$OUT/environment.txt"
 run() {
  local name="$1" mode="$2" target="$3" workers="$4" samples="$5" input="$OUT/inputs/$1" sym
  sym="$input/symbolic"; [[ "$name" != native-mix ]] || sym="$NATIVE_PROFILES"
@@ -120,7 +131,11 @@ done
 # Pairwise closure diagnostics are separate so they do not contaminate timing.
 if [[ "${RUN_PAIR_DIAGNOSTICS:-1}" == 1 ]]; then
  export BEACON_SCHEDULE_PAIR_DIAGNOSTICS=1 BEACON_HINDSIGHT_ORACLE=1
- for name in "${DATASETS[@]}"; do run_set "$name" "$OUT/pairs/$name" "${DIAG_WORKERS:-${WORKERS##*,}}" 1 "contract-reuse symbolic"; done
+ export BEACON_HISTORY_DIAGNOSTICS="${MW_HISTORY_DIAGNOSTICS:-0}"
+ pair_modes="${MW_PAIR_MODES:-contract-reuse symbolic}"
+ for mode in $pair_modes; do case "$mode" in contract-reuse|symbolic|no-feedback) ;; *) echo "Unsupported pair mode: $mode" >&2; exit 2;; esac; done
+ if [[ "$BEACON_HISTORY_DIAGNOSTICS" == 1 && " $pair_modes " != *" no-feedback "* ]]; then echo 'History diagnostics require no-feedback in MW_PAIR_MODES' >&2; exit 2; fi
+ for name in "${DATASETS[@]}"; do run_set "$name" "$OUT/pairs/$name" "${DIAG_WORKERS:-${WORKERS##*,}}" 1 "$pair_modes"; done
 fi
 sha256sum -c "$OUT/inputs.sha256" >/dev/null
 (cd "$NATIVE_PROFILES" && sha256sum -c "$OUT/profiles.sha256" >/dev/null)

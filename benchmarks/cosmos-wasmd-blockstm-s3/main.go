@@ -150,6 +150,11 @@ type Calibration struct {
 }
 
 type Record struct {
+	HistoryMeasured                      bool    `json:"history_measured,omitempty"`
+	HistoryHits                          int     `json:"history_hits,omitempty"`
+	HistoryTP                            uint64  `json:"history_tp,omitempty"`
+	HistoryFP                            uint64  `json:"history_fp,omitempty"`
+	HistoryFN                            uint64  `json:"history_fn,omitempty"`
 	MiddlewarePlanner                    string  `json:"middleware_planner,omitempty"`
 	MiddlewareSelectedPlanner            string  `json:"middleware_selected_planner,omitempty"`
 	MiddlewareSelectionReason            string  `json:"middleware_selection_reason,omitempty"`
@@ -1633,6 +1638,8 @@ func profileWasmdBlockSTM4(repoRoot string, m Manifest, blocks []ExecutionBlock,
 }
 
 func main() {
+	middlewarePlanOnly := flag.Bool("middleware-plan-only", false, "plan one candidate batch without initializing Wasmd or executing transactions")
+	middlewarePlanFeedback := flag.Bool("middleware-plan-feedback-pairs", false, "include feedback pair metadata in planning-only probe")
 	manifestPath := flag.String("manifest", "", "native execution manifest")
 	planPath := flag.String("plan", "", "native execution plan JSONL")
 	streamPlan := flag.Bool("stream-plan", boolEnvDefault("VEGETA_WASMD_STREAM_PLAN", false), "stream the execution plan one block at a time to bound memory on large workloads")
@@ -1758,6 +1765,12 @@ func main() {
 		"write Wasmd overhead diagnostics JSON (default: <output>.overhead.json)",
 	)
 	flag.Parse()
+	if *middlewarePlanOnly {
+		if err := runMiddlewarePlanProbe(*repoRoot, *symbolicDir, *planPath, *datasetLabel, *rustDependencyDiagnostics, *middlewarePlanFeedback); err != nil {
+			panic(err)
+		}
+		return
+	}
 	if !rustValidPlannerMode(*rustPlannerMode) {
 		panic("invalid --symbgraph-rust-planner: " + *rustPlannerMode)
 	}
@@ -2543,6 +2556,7 @@ func main() {
 						BaselineScope: rustRunnerOptions.Scope(), BlockSTMPreEstimate: false, SpeculatedTransactions: symbStats.Speculated,
 						ConflictAnalysisNanos: symbStats.ConflictAnalysisNanos,
 						ReusedTransactions:    symbStats.Reused, ValidationNanos: symbDiag.ValidationNanos, ReplayExecutionNanos: symbDiag.ReplayExecutionNanos,
+						HistoryMeasured: symbDiag.HistoryMeasured, HistoryHits: symbDiag.HistoryHits, HistoryTP: symbDiag.HistoryTP, HistoryFP: symbDiag.HistoryFP, HistoryFN: symbDiag.HistoryFN,
 						SchedulePairsMeasured: symbDiag.SchedulePairsMeasured, ScheduleTP: symbDiag.ScheduleTP, ScheduleFP: symbDiag.ScheduleFP, ScheduleFN: symbDiag.ScheduleFN,
 						SymbGraphVariant: symbDiag.Variant, SymbPlanNanos: symbDiag.PlanNanos, SymbPreexecutionNanos: symbDiag.PreexecutionNanos,
 						SymbBranchCreateNanos: symbDiag.BranchCreateNanos, SymbVisibilityNanos: symbDiag.VisibilityNanos,
