@@ -57,8 +57,10 @@ type rustPlanTransaction struct {
 }
 
 type rustPlanRequest struct {
-	Epoch        uint64                `json:"epoch"`
-	Transactions []rustPlanTransaction `json:"transactions"`
+	CompactFeedbackPairs bool                  `json:"compact_feedback_pairs,omitempty"`
+	SkipFeedbackPairs    bool                  `json:"skip_feedback_pairs,omitempty"`
+	Epoch                uint64                `json:"epoch"`
+	Transactions         []rustPlanTransaction `json:"transactions"`
 }
 
 type rustPlanDependency struct {
@@ -98,6 +100,7 @@ type rustBridgePlanTimings struct {
 	RequestMarshalNanos    uint64 `json:"-"`
 	CGORoundTripNanos      uint64 `json:"-"`
 	ResponseUnmarshalNanos uint64 `json:"-"`
+	ResponseBytes          uint64 `json:"-"`
 }
 
 type rustPlanningSnapshot struct {
@@ -113,12 +116,8 @@ type rustPlanningSnapshot struct {
 	SofteningMinConfidence                 float64 `json:"softening_min_confidence"`
 }
 
-type rustPlanPair struct {
-	Left  int `json:"left"`
-	Right int `json:"right"`
-}
-
 type rustPlanResponse struct {
+	ControlGroups                       []int                       `json:"-"`
 	TransactionCount                    int                         `json:"transaction_count"`
 	ComponentCount                      int                         `json:"component_count"`
 	CandidateEdges                      int                         `json:"candidate_edges"`
@@ -133,6 +132,9 @@ type rustPlanResponse struct {
 	Dependencies                        []rustPlanDependency        `json:"dependencies"`
 	DependencyReasons                   []rustPlanDependencyReasons `json:"dependency_reasons"`
 	FeedbackPairs                       []rustPlanPair              `json:"feedback_pairs"`
+	FeedbackPairRuns                    [][]int                     `json:"feedback_pair_runs,omitempty"`
+	StaticCandidatePairRuns             [][]int                     `json:"static_candidate_pair_runs,omitempty"`
+	StaticCandidateGroups               [][]int                     `json:"static_candidate_groups,omitempty"`
 	Levels                              [][]int                     `json:"levels"`
 	BridgeTimings                       rustBridgePlanTimings       `json:"-"`
 }
@@ -462,6 +464,10 @@ func (b *RustSymbGraphBridge) Close() {
 }
 
 func (b *RustSymbGraphBridge) Plan(block ExecutionBlock, estimatedCosts []uint32) (rustPlanResponse, error) {
+	return b.planWithFeedbackPairs(block, estimatedCosts, true)
+}
+
+func (b *RustSymbGraphBridge) planWithFeedbackPairs(block ExecutionBlock, estimatedCosts []uint32, needPairs bool) (rustPlanResponse, error) {
 	if b == nil || b.ffi == nil {
 		return rustPlanResponse{}, fmt.Errorf("Rust SymbGraph bridge is closed")
 	}
@@ -470,6 +476,8 @@ func (b *RustSymbGraphBridge) Plan(block ExecutionBlock, estimatedCosts []uint32
 	if err != nil {
 		return rustPlanResponse{}, err
 	}
+	request.CompactFeedbackPairs = true
+	request.SkipFeedbackPairs = !needPairs
 	buildNanos := uint64(time.Since(buildStarted).Nanoseconds())
 	response, err := b.ffi.plan(request)
 	if err != nil {

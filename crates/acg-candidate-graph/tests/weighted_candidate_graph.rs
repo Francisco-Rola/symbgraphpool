@@ -337,6 +337,32 @@ fn concrete_candidate_miss_overrides_false_predicate_and_same_instance_fast_path
         )
         .unwrap();
     assert!(retained.edges()[0].is_historical_override());
+
+    // Large enough to enter the indexed path if candidate-miss history were ignored.
+    // Every pair is symbolically False but must remain materialized in both builders.
+    let inputs = || (0..16).map(|i| tx(&graph, i + 1, "execute::Credit", 1,
+        json!({"account": format!("account-{i}")}))).collect::<Vec<_>>();
+    let ordinary = CandidateGraphBuilder::new(&graph)
+        .build_weighted(inputs(), &store, &feedback_config, weighted_config(1, 0.0))
+        .unwrap();
+    assert_eq!(ordinary.edges().len(), 120);
+    assert!(ordinary.edges().iter().all(|edge| edge.is_historical_override()));
+    let atomic = PreparedCandidateGraphBuilder::new(&graph).build_weighted_atomic(
+        &graph,
+        inputs().into_iter().map(|t| AtomicCandidateTransaction {
+            tx_id: t.tx_id,
+            predicted_position: t.predicted_position,
+            inclusion_probability: t.inclusion_probability,
+            estimated_execution_cost: t.estimated_execution_cost,
+            components: vec![CandidateComponent {
+                profile_id: t.profile_id,
+                instance_id: t.instance_id,
+                input_bindings: t.input_bindings,
+            }],
+        }).collect(),
+        &store, &feedback_config, weighted_config(1, 0.0),
+    ).unwrap();
+    assert_eq!(atomic.graph().edges(), ordinary.edges());
 }
 
 #[test]

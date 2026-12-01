@@ -710,3 +710,39 @@ fn consensus_cutoff_stops_parallel_launch_frontier_and_reconciles_remainder() {
         );
     }
 }
+
+#[test]
+fn middleware_reader_replays_when_visible_writer_is_omitted_or_moved_later() {
+    for omit_writer in [true, false] {
+        let (engine, contract, _) = setup();
+        let writer = request(
+            10,
+            &contract,
+            json!({"action":"blind_set","key":"source","value":"one"}),
+        );
+        let reader = request(
+            11,
+            &contract,
+            json!({"action":"read_then_write","source":"source","target":"seen"}),
+        );
+        let prepared = engine
+            .preexecute_dependency_plan(
+                ParallelExecutionConfig { workers: 2 },
+                vec![canonical(0, writer.clone()), canonical(1, reader.clone())],
+                vec![tx_ids(&[10]), tx_ids(&[11])],
+                vec![hard_dependency(10, 11)],
+            )
+            .unwrap();
+        let mut decided = vec![canonical(0, reader)];
+        if !omit_writer {
+            decided.push(canonical(1, writer));
+        }
+        let outcome = engine.reconcile_prepared_block(decided, prepared).unwrap();
+        assert_eq!(outcome.speculative.replayed_transactions, 1);
+        assert_eq!(engine.raw_storage(&contract, b"seen"), Some(b"zero".to_vec()));
+        assert_eq!(
+            engine.raw_storage(&contract, b"source"),
+            Some(if omit_writer { b"zero".to_vec() } else { b"one".to_vec() })
+        );
+    }
+}

@@ -136,6 +136,10 @@ struct PlanTransaction {
 struct PlanRequest {
     epoch: u64,
     transactions: Vec<PlanTransaction>,
+    #[serde(default)]
+    compact_feedback_pairs: bool,
+    #[serde(default)]
+    skip_feedback_pairs: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -266,6 +270,14 @@ struct PlanResponse {
     dependencies: Vec<ParentDependency>,
     dependency_reasons: Vec<ParentDependencyReasons>,
     feedback_pairs: Vec<ParentPair>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    feedback_pair_runs: Option<Vec<[usize; 3]>>,
+    // Static candidates before scheduling/reduction, including compact cliques.
+    // None means legacy protocol: consumers must not filter negative evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    static_candidate_pair_runs: Option<Vec<[usize; 3]>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    static_candidate_groups: Vec<Vec<usize>>,
     levels: Vec<Vec<usize>>,
 }
 
@@ -716,26 +728,36 @@ impl SchedulerState {
         // runtime-discovered fallback topology participates exactly like static profile adjacency.
         let started = Instant::now();
         let mut feedback_pairs = BTreeSet::<(usize, usize)>::new();
-        for edge in self.profile_graph.edges() {
-            insert_profile_parent_pairs(
-                &mut feedback_pairs,
-                &profile_parents,
-                edge.source,
-                edge.target,
-            );
+        if !request.skip_feedback_pairs {
+            for edge in self.profile_graph.edges() {
+                insert_profile_parent_pairs(
+                    &mut feedback_pairs,
+                    &profile_parents,
+                    edge.source,
+                    edge.target,
+                );
+            }
+            for fallback in self.feedback.fallback_edges() {
+                insert_profile_parent_pairs(
+                    &mut feedback_pairs,
+                    &profile_parents,
+                    fallback.source,
+                    fallback.target,
+                );
+            }
         }
-        for fallback in self.feedback.fallback_edges() {
-            insert_profile_parent_pairs(
-                &mut feedback_pairs,
-                &profile_parents,
-                fallback.source,
-                fallback.target,
-            );
-        }
-        let feedback_pairs = feedback_pairs
-            .into_iter()
-            .map(|(left, right)| ParentPair { left, right })
-            .collect::<Vec<_>>();
+        let (feedback_pairs, feedback_pair_runs) = if request.compact_feedback_pairs {
+            (Vec::new(), Some(compact_parent_pairs(feedback_pairs)))
+        } else {
+            (feedback_pairs.into_iter().map(|(left, right)| ParentPair { left, right }).collect(), None)
+        };
+        let (static_candidate_pair_runs, static_candidate_groups) =
+            if request.compact_feedback_pairs && !request.skip_feedback_pairs {
+                let (runs, groups) = static_candidate_feedback_mask(&graph, &candidate_provenances);
+                (Some(runs), groups)
+            } else {
+                (None, Vec::new())
+            };
         timings.feedback_pairs_nanos = nanos_u64(started.elapsed());
 
         let started = Instant::now();
@@ -758,6 +780,9 @@ impl SchedulerState {
             dependencies,
             dependency_reasons,
             feedback_pairs,
+            feedback_pair_runs,
+            static_candidate_pair_runs,
+            static_candidate_groups,
             levels,
         };
         self.last_plan = Some(LastPlan {
@@ -1186,6 +1211,44 @@ fn canonical_parent_pair(left: usize, right: usize) -> Option<(usize, usize)> {
         Ordering::Equal => None,
         Ordering::Greater => Some((right, left)),
     }
+}
+
+// Encode the sorted pair set as [left, right_start, right_end_exclusive].
+// This is lossless, including sparse pairs, and does not change observation order.
+fn compact_parent_pairs(pairs: BTreeSet<(usize, usize)>) -> Vec<[usize; 3]> {
+    let mut runs: Vec<[usize; 3]> = Vec::new();
+    for (left, right) in pairs {
+        if let Some(last) = runs.last_mut() {
+            if last[0] == left && last[2] == right {
+                last[2] = right + 1;
+                continue;
+            }
+        }
+        runs.push([left, right, right + 1]);
+    }
+    runs
+}
+
+// Keep a parent pair if ANY static provenance could consume negative evidence.
+// This is an upper bound on the per-edge predicate in feedback(); the Rust
+// feedback loop still performs its original exact attribution. Do not use the
+// reduced scheduling DAG: it may omit static candidate edges and clique members.
+fn static_candidate_feedback_mask(
+    graph: &CandidateGraph,
+    provenances: &BTreeMap<(TxIndex, TxIndex), BTreeSet<EdgeProvenance>>,
+) -> (Vec<[usize; 3]>, Vec<Vec<usize>>) {
+    let pairs = provenances.iter().filter_map(|(&(left, right), items)| {
+        if items.iter().any(|p| matches!(p, EdgeProvenance::Static { .. })) {
+            canonical_parent_pair(left.0 as usize, right.0 as usize)
+        } else {
+            None
+        }
+    }).collect::<BTreeSet<_>>();
+    let groups = graph.compact_groups().iter()
+        .filter(|g| matches!(g.provenance(), EdgeProvenance::Static { .. }))
+        .map(|g| g.members().iter().map(|member| member.0 as usize).collect())
+        .collect();
+    (compact_parent_pairs(pairs), groups)
 }
 
 fn insert_profile_parent_pairs(
@@ -1690,11 +1753,100 @@ mod tests {
     }
 
     #[test]
+    fn middleware_feedback_pair_runs_preserve_sorted_pairs() {
+        let pairs = BTreeSet::from([(0, 1), (0, 2), (0, 4), (1, 2), (1, 3)]);
+        assert_eq!(compact_parent_pairs(pairs), vec![[0, 1, 3], [0, 4, 5], [1, 2, 4]]);
+        assert!(compact_parent_pairs(BTreeSet::new()).is_empty());
+    }
+
+    #[test]
+    fn middleware_feedback_transport_does_not_change_dependencies() {
+        let request = |compact_feedback_pairs, skip_feedback_pairs| PlanRequest {
+            epoch: 1,
+            compact_feedback_pairs,
+            skip_feedback_pairs,
+            transactions: vec![
+                PlanTransaction { tx_id: 1, components: vec![transfer("token-a", "alice", "bob")], hard_resources: vec![] },
+                PlanTransaction { tx_id: 2, components: vec![transfer("token-a", "alice", "carol")], hard_resources: vec![] },
+            ],
+        };
+        let legacy = state().plan(request(false, false)).unwrap();
+        let compact = state().plan(request(true, false)).unwrap();
+        let skipped = state().plan(request(true, true)).unwrap();
+        assert_eq!(legacy.dependencies, compact.dependencies);
+        assert_eq!(legacy.dependencies, skipped.dependencies);
+        assert_eq!(legacy.feedback_pairs, vec![ParentPair { left: 0, right: 1 }]);
+        assert_eq!(compact.feedback_pair_runs, Some(vec![[0, 1, 2]]));
+        assert_eq!(skipped.feedback_pair_runs, Some(vec![]));
+        assert!(compact.feedback_pairs.is_empty());
+    }
+
+    #[test]
+    fn middleware_feedback_sparse_mask_preserves_model_updates() {
+        let request = || PlanRequest {
+            epoch: 1,
+            compact_feedback_pairs: true,
+            skip_feedback_pairs: false,
+            transactions: vec![
+                PlanTransaction { tx_id: 1, components: vec![transfer("token-a", "alice", "bob")], hard_resources: vec![] },
+                PlanTransaction { tx_id: 2, components: vec![transfer("token-a", "alice", "carol")], hard_resources: vec![] },
+                PlanTransaction { tx_id: 3, components: vec![transfer("token-a", "dave", "eve")], hard_resources: vec![] },
+                PlanTransaction { tx_id: 4, components: vec![transfer("token-b", "alice", "bob")], hard_resources: vec![] },
+            ],
+        };
+        let mut legacy = state();
+        let mut sparse = state();
+        let plan = sparse.plan(request()).unwrap();
+        legacy.plan(request()).unwrap();
+        let mut mask = BTreeSet::new();
+        for [left, start, end] in plan.static_candidate_pair_runs.as_ref().unwrap() {
+            for right in *start..*end { mask.insert((*left, right)); }
+        }
+        for group in &plan.static_candidate_groups {
+            for (offset, &left) in group.iter().enumerate() {
+                for &right in &group[offset+1..] { mask.insert((left, right)); }
+            }
+        }
+        let last = sparse.last_plan.as_ref().unwrap();
+        let mut all = Vec::new();
+        for [left, start, end] in plan.feedback_pair_runs.as_ref().unwrap() {
+            for right in *start..*end {
+                let eligible = parent_static_edges(&sparse.profile_graph, last, *left, right)
+                    .into_iter().any(|edge| parent_has_static_candidate(last, *left, right, edge));
+                assert!(!eligible || mask.contains(&(*left, right)), "mask omitted static candidate");
+                for source in [FeedbackSource::PreExecution, FeedbackSource::Replay] {
+                    let conflict = *left == 0 && right == 2; // deliberately include a miss
+                    all.push(PairObservation { left: *left, right, conflict,
+                        conflict_kinds: if conflict { ConflictKinds::WRITE_READ.bits() } else { 0 }, source });
+                }
+            }
+        }
+        let kept = all.iter().filter(|o| o.conflict || mask.contains(&(o.left,o.right))).cloned().collect::<Vec<_>>();
+        assert!(kept.len() < all.len(), "test must discard some negative evidence");
+        let feedback = |observations| FeedbackRequest {
+            epoch: 1, observations, replay_attributions: vec![], serialization: vec![], economics: EconomicsObservation::default(),
+        };
+        let a = legacy.feedback(feedback(all)).unwrap();
+        let b = sparse.feedback(feedback(kept)).unwrap();
+        assert_eq!(serde_json::to_value(a).unwrap(), serde_json::to_value(b).unwrap());
+        let mut next = request(); next.epoch = 2;
+        let a = legacy.plan(next).unwrap();
+        let mut next = request(); next.epoch = 2;
+        let b = sparse.plan(next).unwrap();
+        assert_eq!(a.dependencies, b.dependencies);
+        assert_eq!(a.logical_candidate_edges, b.logical_candidate_edges);
+        assert_eq!(a.feedback_pair_runs, b.feedback_pair_runs);
+        assert_eq!(a.static_candidate_pair_runs, b.static_candidate_pair_runs);
+    }
+
+    #[test]
     fn real_native_profile_builds_same_instance_dependency() {
         let mut state = state();
         let plan = state
             .plan(PlanRequest {
                 epoch: 1,
+                compact_feedback_pairs: false,
+                skip_feedback_pairs: false,
                 transactions: vec![
                     PlanTransaction {
                         tx_id: 1,
@@ -1723,6 +1875,8 @@ mod tests {
         let plan = state
             .plan(PlanRequest {
                 epoch: 1,
+                compact_feedback_pairs: false,
+                skip_feedback_pairs: false,
                 transactions: vec![
                     PlanTransaction {
                         tx_id: 1,
@@ -1762,6 +1916,8 @@ mod tests {
         let plan = state
             .plan(PlanRequest {
                 epoch: 1,
+                compact_feedback_pairs: false,
+                skip_feedback_pairs: false,
                 transactions: vec![
                     PlanTransaction {
                         tx_id: 1,
@@ -1786,6 +1942,8 @@ mod tests {
         let plan = state
             .plan(PlanRequest {
                 epoch: 1,
+                compact_feedback_pairs: false,
+                skip_feedback_pairs: false,
                 transactions: vec![
                     PlanTransaction {
                         tx_id: 1,
@@ -1856,6 +2014,8 @@ mod tests {
         let plan = state
             .plan(PlanRequest {
                 epoch: 1,
+                compact_feedback_pairs: false,
+                skip_feedback_pairs: false,
                 transactions: vec![PlanTransaction {
                     tx_id: 1,
                     components: vec![transfer("token-a", "alice", "bob")],
@@ -1883,6 +2043,8 @@ mod tests {
         let _ = state
             .plan(PlanRequest {
                 epoch: 1,
+                compact_feedback_pairs: false,
+                skip_feedback_pairs: false,
                 transactions: vec![
                     PlanTransaction {
                         tx_id: 1,

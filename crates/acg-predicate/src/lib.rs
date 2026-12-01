@@ -4,8 +4,9 @@
 //! concrete transaction bindings and returns three-valued results so missing state or unsupported
 //! analyzer expressions remain conservative instead of being treated as independence proofs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::sync::{Arc, RwLock};
 
 use acg_core::{
     ClauseResolution, DelegationFrame, DependencyKind, GuardRef, InstanceId, KeyMatch,
@@ -54,20 +55,30 @@ pub struct ClauseEvaluation {
     pub unknown_reasons: Vec<UnknownReason>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct InputBindings {
     root: Value,
+    // Bindings are immutable; cache both complete and incomplete evaluations per
+    // input, including across clones of that input. Never cache across different roots.
+    expression_cache: Arc<RwLock<HashMap<CompiledExpression, Arc<EvaluatedKeys>>>>,
+}
+
+impl PartialEq for InputBindings {
+    fn eq(&self, other: &Self) -> bool {
+        self.root == other.root
+    }
 }
 
 impl InputBindings {
     pub fn from_value(root: Value) -> Self {
-        Self { root }
+        Self {
+            root,
+            expression_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
     }
 
     pub fn from_object(root: Map<String, Value>) -> Self {
-        Self {
-            root: Value::Object(root),
-        }
+        Self::from_value(Value::Object(root))
     }
 
     pub fn empty() -> Self {
@@ -79,7 +90,28 @@ impl InputBindings {
     }
 
     pub fn get(&self, expression: &CompiledExpression) -> EvaluatedKeys {
-        evaluate_expression(expression, &self.root)
+        self.get_cached(expression).as_ref().clone()
+    }
+
+    fn get_cached(&self, expression: &CompiledExpression) -> Arc<EvaluatedKeys> {
+        if let Some(value) = self
+            .expression_cache
+            .read()
+            .expect("input expression cache poisoned")
+            .get(expression)
+            .cloned()
+        {
+            return value;
+        }
+        // Evaluate outside the lock. A concurrent miss can compute the same
+        // immutable value twice, but both callers will see the same result.
+        let evaluated = Arc::new(evaluate_expression(expression, &self.root));
+        self.expression_cache
+            .write()
+            .expect("input expression cache poisoned")
+            .entry(expression.clone())
+            .or_insert(evaluated)
+            .clone()
     }
 }
 
@@ -255,7 +287,7 @@ impl CompiledPredicate {
         }) {
             return None;
         }
-        let evaluated = bindings.get(left);
+        let evaluated = bindings.get_cached(left);
         if !evaluated.complete || evaluated.values.len() != 1 {
             return None;
         }
@@ -272,16 +304,124 @@ impl CompiledPredicate {
         right_instance: InstanceId,
         right_bindings: &InputBindings,
     ) -> PredicateResult {
-        self.clauses
-            .iter()
-            .fold(PredicateResult::False, |result, clause| {
-                result.or(clause.evaluate(
-                    left_instance,
-                    left_bindings,
-                    right_instance,
-                    right_bindings,
-                ))
-            })
+        let mut result = PredicateResult::False;
+        for clause in &self.clauses {
+            result = result.or(clause.evaluate(
+                left_instance,
+                left_bindings,
+                right_instance,
+                right_bindings,
+            ));
+            if result == PredicateResult::True {
+                break;
+            }
+        }
+        result
+    }
+
+    /// Evaluate one oriented relationship in bulk. Return every True or Unknown pair,
+    /// in the same left-major order as the scalar nested loops. False pairs are absent.
+    /// The caller must NOT use this to prune pairs when learned candidate-miss history
+    /// makes False pairs eligible for materialization. A bounded scratch matrix avoids
+    /// unbounded memory consumption; small or oversized relationships use scalar evaluation.
+    /// `same_bucket` means the identical input slice is used on both sides (left < right).
+    pub fn indexed_nonfalse_pairs(
+        &self,
+        left: &[(InstanceId, &InputBindings)],
+        right: &[(InstanceId, &InputBindings)],
+        same_bucket: bool,
+    ) -> Option<Vec<(usize, usize, PredicateResult)>> {
+        let cells = left.len().checked_mul(right.len())?;
+        if !(64..=1_048_576).contains(&cells) || (same_bucket && left.len() != right.len()) {
+            return None;
+        }
+        let width = right.len();
+        let mut results = vec![PredicateResult::False; cells];
+        for clause in &self.clauses {
+            // Guards depend only on their own component. Resolve each once per clause,
+            // including Unknown guards. False guards eliminate a component for this clause.
+            let right_guards: Vec<_> = right
+                .iter()
+                .map(|(_, bindings)| clause.right_guard.evaluate(bindings))
+                .collect();
+            let scope = |instance: InstanceId| {
+                clause.require_same_contract_instance.then_some(instance)
+            };
+            let mut active = HashMap::<Option<InstanceId>, Vec<usize>>::new();
+            let mut incomplete = HashMap::<Option<InstanceId>, Vec<usize>>::new();
+            let mut index = HashMap::<(Option<InstanceId>, BindingKey), Vec<usize>>::new();
+            for (j, &(instance, bindings)) in right.iter().enumerate() {
+                if right_guards[j] == PredicateResult::False {
+                    continue;
+                }
+                let instance_scope = scope(instance);
+                active.entry(instance_scope).or_default().push(j);
+                if let CompiledKeyMatch::InputEquality { right: expression, .. } = &clause.key_match {
+                    let keys = bindings.get_cached(expression);
+                    if !keys.complete {
+                        incomplete.entry(instance_scope).or_default().push(j);
+                    }
+                    for key in &keys.values {
+                        index.entry((instance_scope, key.clone())).or_default().push(j);
+                    }
+                }
+            }
+            for (i, &(instance, bindings)) in left.iter().enumerate() {
+                let left_guard = clause.left_guard.evaluate(bindings);
+                if left_guard == PredicateResult::False {
+                    continue;
+                }
+                let instance_scope = scope(instance);
+                let mut emit = |j: usize, key_result: PredicateResult| {
+                    if same_bucket && j <= i {
+                        return;
+                    }
+                    let result = key_result.and(left_guard).and(right_guards[j]);
+                    let cell = &mut results[i * width + j];
+                    *cell = cell.or(result);
+                };
+                match &clause.key_match {
+                    CompiledKeyMatch::WholeResource | CompiledKeyMatch::Unresolved => {
+                        let key_result = if matches!(&clause.key_match, CompiledKeyMatch::WholeResource) {
+                            PredicateResult::True
+                        } else {
+                            PredicateResult::Unknown
+                        };
+                        if let Some(matches) = active.get(&instance_scope) {
+                            for &j in matches {
+                                emit(j, key_result);
+                            }
+                        }
+                    }
+                    CompiledKeyMatch::InputEquality { left: expression, .. } => {
+                        let keys = bindings.get_cached(expression);
+                        // Any incomplete operand makes a nonmatch Unknown, never False.
+                        // Emit Unknown first; a concrete matching key upgrades it to True
+                        // when both guards are True. This is exactly compare_key_sets.
+                        let unknown = if keys.complete {
+                            incomplete.get(&instance_scope)
+                        } else {
+                            active.get(&instance_scope)
+                        };
+                        if let Some(matches) = unknown {
+                            for &j in matches {
+                                emit(j, PredicateResult::Unknown);
+                            }
+                        }
+                        for key in &keys.values {
+                            if let Some(matches) = index.get(&(instance_scope, key.clone())) {
+                                for &j in matches {
+                                    emit(j, PredicateResult::True);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(results.into_iter().enumerate().filter_map(|(offset, result)| {
+            (result != PredicateResult::False).then_some((offset / width, offset % width, result))
+        }).collect())
     }
 
     /// Diagnostic evaluation retaining one result per alternative clause and the reasons for
@@ -369,14 +509,22 @@ impl CompiledClause {
         let key_result = match &self.key_match {
             CompiledKeyMatch::WholeResource => PredicateResult::True,
             CompiledKeyMatch::InputEquality { left, right } => {
-                compare_key_sets(&left_bindings.get(left), &right_bindings.get(right))
+                compare_key_sets(
+                    left_bindings.get_cached(left).as_ref(),
+                    right_bindings.get_cached(right).as_ref(),
+                )
             }
             CompiledKeyMatch::Unresolved => PredicateResult::Unknown,
         };
 
-        key_result
-            .and(self.left_guard.evaluate(left_bindings))
-            .and(self.right_guard.evaluate(right_bindings))
+        if key_result == PredicateResult::False {
+            return PredicateResult::False;
+        }
+        let result = key_result.and(self.left_guard.evaluate(left_bindings));
+        if result == PredicateResult::False {
+            return PredicateResult::False;
+        }
+        result.and(self.right_guard.evaluate(right_bindings))
     }
 
     fn evaluate_detailed(
@@ -393,8 +541,8 @@ impl CompiledClause {
             unknown_reasons.extend(self.static_unknown_reasons.iter().copied());
             match &self.key_match {
                 CompiledKeyMatch::InputEquality { left, right } => {
-                    let left_keys = left_bindings.get(left);
-                    let right_keys = right_bindings.get(right);
+                    let left_keys = left_bindings.get_cached(left);
+                    let right_keys = right_bindings.get_cached(right);
                     if compare_key_sets(&left_keys, &right_keys) == PredicateResult::Unknown {
                         if left.contains_unsupported() || right.contains_unsupported() {
                             unknown_reasons.push(UnknownReason::UnsupportedExpression);
@@ -558,20 +706,24 @@ impl GuardNode {
                 left,
                 operator,
                 right,
-            } => compare_guard_values(bindings.get(left), *operator, bindings.get(right)),
+            } => compare_guard_values(
+                bindings.get_cached(left).as_ref(),
+                *operator,
+                bindings.get_cached(right).as_ref(),
+            ),
             Self::Unsupported => PredicateResult::Unknown,
         }
     }
 }
 
 fn compare_guard_values(
-    left: EvaluatedKeys,
+    left: &EvaluatedKeys,
     operator: CompareOperator,
-    right: EvaluatedKeys,
+    right: &EvaluatedKeys,
 ) -> PredicateResult {
     match operator {
-        CompareOperator::Eq => compare_key_sets(&left, &right),
-        CompareOperator::Ne => match compare_key_sets(&left, &right) {
+        CompareOperator::Eq => compare_key_sets(left, right),
+        CompareOperator::Ne => match compare_key_sets(left, right) {
             PredicateResult::True => PredicateResult::False,
             PredicateResult::False => PredicateResult::True,
             PredicateResult::Unknown => PredicateResult::Unknown,

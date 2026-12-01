@@ -72,13 +72,22 @@ func (x *rustCanonicalWriteIndex) invalidating(reader int, tracker *accessTracke
 	return out
 }
 
-func rustInvalidatingByScan(reader int, receipt rustReadyReceipt, finalTrackers []*accessTracker, replayed []bool) []int {
+// Include the locations of discarded speculative writes in the invalidation
+// footprint. They are metadata only: never apply these writes to canonical state.
+func rustReplayInvalidationWrites(canonical, speculative writeSet) writeSet {
+	out := newWriteSet(len(canonical.exact) + len(speculative.exact))
+	out.merge(canonical)
+	out.merge(speculative)
+	return out
+}
+
+func rustInvalidatingByScan(reader int, receipt rustReadyReceipt, footprints []writeSet, replayed []bool) []int {
 	var invalidating []int
 	for predecessor := 0; predecessor < reader; predecessor++ {
 		if receipt.visible.contains(predecessor) && !replayed[predecessor] {
 			continue
 		}
-		if finalTrackers[predecessor] != nil && readsConflictWithWrites(receipt.store.tracker, &finalTrackers[predecessor].writes) {
+		if readsConflictWithWrites(receipt.store.tracker, &footprints[predecessor]) {
 			invalidating = append(invalidating, predecessor)
 		}
 	}

@@ -150,6 +150,15 @@ type Calibration struct {
 }
 
 type Record struct {
+	MiddlewarePlanner                    string  `json:"middleware_planner,omitempty"`
+	MiddlewareSelectedPlanner            string  `json:"middleware_selected_planner,omitempty"`
+	MiddlewareSelectionReason            string  `json:"middleware_selection_reason,omitempty"`
+	MiddlewareReplaySummary              string  `json:"middleware_replay_summary,omitempty"`
+	MiddlewareSelectionNanos             uint64  `json:"middleware_selection_nanos,omitempty"`
+	SchedulePairsMeasured                bool    `json:"schedule_pairs_measured,omitempty"`
+	ScheduleTP                           uint64  `json:"schedule_tp,omitempty"`
+	ScheduleFP                           uint64  `json:"schedule_fp,omitempty"`
+	ScheduleFN                           uint64  `json:"schedule_fn,omitempty"`
 	SchemaVersion                        int     `json:"schema_version"`
 	Dataset                              string  `json:"dataset"`
 	Sample                               int     `json:"sample"`
@@ -254,6 +263,7 @@ type Record struct {
 	SymbRustFeedbackNanos                 uint64                `json:"symb_rust_feedback_nanos,omitempty"`
 	SymbDependencyEdges                   int                   `json:"symb_dependency_edges,omitempty"`
 	SymbFeedbackPairs                     int                   `json:"symb_feedback_pairs,omitempty"`
+	SymbFeedbackObservations              int                   `json:"symb_feedback_observations"`
 	SymbPhysicalCandidateEdges            int                   `json:"symb_physical_candidate_edges"`
 	SymbLogicalCandidateEdges             int                   `json:"symb_logical_candidate_edges"`
 	SymbCompactCandidateGroups            int                   `json:"symb_compact_candidate_groups"`
@@ -301,6 +311,9 @@ type Record struct {
 	SymbPlanRequestMarshalNanos           uint64                `json:"symb_plan_request_marshal_nanos,omitempty"`
 	SymbPlanCGORoundTripNanos             uint64                `json:"symb_plan_cgo_roundtrip_nanos,omitempty"`
 	SymbPlanResponseUnmarshalNanos        uint64                `json:"symb_plan_response_unmarshal_nanos,omitempty"`
+	SymbPlanResponseBytes                 uint64                `json:"symb_plan_response_bytes,omitempty"`
+	SymbOracleNanos                       uint64                `json:"symb_oracle_nanos,omitempty"`
+	SymbOracleMeasured                    bool                  `json:"symb_oracle_measured"`
 	SymbPlanRustDecodeNanos               uint64                `json:"symb_plan_rust_decode_nanos,omitempty"`
 	SymbPlanResolveComponentsNanos        uint64                `json:"symb_plan_resolve_components_nanos,omitempty"`
 	SymbPlanCandidateGraphNanos           uint64                `json:"symb_plan_candidate_graph_nanos,omitempty"`
@@ -1731,6 +1744,7 @@ func main() {
 	rustExplorationMaxTransactions := flag.String("symbgraph-rust-exploration-max-transactions", os.Getenv("VEGETA_S3_RUST_ACG_EXPLORATION_MAX_TRANSACTIONS"), "override maximum exploration transactions per block; blank keeps Rust default")
 	rustIndependenceBeforeSoftening := flag.String("symbgraph-rust-independence-before-softening", os.Getenv("VEGETA_S3_RUST_ACG_INDEPENDENCE_BEFORE_SOFTENING"), "override independent observations required before hard-to-soft demotion; blank keeps Rust default")
 	rustSofteningMinConfidence := flag.String("symbgraph-rust-softening-min-confidence", os.Getenv("VEGETA_S3_RUST_ACG_SOFTENING_MIN_CONFIDENCE"), "override minimum confidence for hard-to-soft demotion; blank keeps Rust default")
+	rustPlannerMode := flag.String("symbgraph-rust-planner", rustEnvOr("VEGETA_S3_RUST_ACG_PLANNER", "symbolic"), "planner control: symbolic|no-feedback|serial-reuse|no-prediction|contract-reuse|concrete-discovery|adaptive-reuse")
 	rustACGOnly := flag.Bool("rust-acg-only", boolEnv("VEGETA_S3_RUST_ACG_ONLY"), "run only matched direct-serial + Rust ACG + ACG-Oracle rows (skip BlockSTM, AriaFB, and Vegeta) for policy diagnostics")
 	rustDependencyDiagnostics := flag.Bool("symbgraph-rust-dependency-diagnostics", boolEnv("VEGETA_S3_RUST_ACG_DEPENDENCY_DIAGNOSTICS"), "emit dependency/critical-path reason metadata from Rust; disabled by default to avoid perturbing publication timing")
 	investigateOverhead := flag.Bool(
@@ -1744,6 +1758,9 @@ func main() {
 		"write Wasmd overhead diagnostics JSON (default: <output>.overhead.json)",
 	)
 	flag.Parse()
+	if !rustValidPlannerMode(*rustPlannerMode) {
+		panic("invalid --symbgraph-rust-planner: " + *rustPlannerMode)
+	}
 	if *iavlCacheSize < 0 {
 		panic("--iavl-cache-size must be >= 0")
 	}
@@ -1994,6 +2011,7 @@ func main() {
 		return app, err
 	}
 	for sample := 0; sample < *samples; sample++ {
+		var middlewareSelector middlewareStrategySelector
 		rustBridge, e := NewRustSymbGraphBridgeWithPlanningAndDiagnostics(*repoRoot, *symbolicDir, rustPlanningOverrides, *rustDependencyDiagnostics)
 		if e != nil {
 			panic(e)
@@ -2478,6 +2496,17 @@ func main() {
 					symbRunner := NewRustSymbGraphRunnerWithOptions(*workers, block, rustBridge, estimatedCosts, rustRunnerOptions)
 					symbRunner.SetSerialServiceNanos(serialNanos)
 					symbStart := time.Now()
+					selectedMode, selectionReason := *rustPlannerMode, ""
+					var selectionNanos uint64
+					if *rustPlannerMode == "adaptive-reuse" {
+						selectedMode, selectionReason = middlewareSelector.choose(*workers, len(block.Transactions))
+						selectionNanos = uint64(time.Since(symbStart).Nanoseconds())
+					}
+					if selectedMode != "symbolic" {
+						symbRunner.plannerMode = selectedMode
+						symbRunner.feedbackEnabled = false
+						symbRunner.variantOverride = selectedMode + "+" + rustRunnerOptions.Variant()
+					}
 					_, e = symbRunner.Run(context.Background(), symbBlockCtx.MultiStore(), txBytes(block), func(_ []byte, _ sdk.Tx, ms storetypes.MultiStore, idx int, _ map[string]any) *abci.ExecTxResult {
 						ctx := symbBlockCtx.WithMultiStore(ms).WithEventManager(sdk.NewEventManager()).WithGasMeter(storetypes.NewInfiniteGasMeter())
 						tx := block.Transactions[idx]
@@ -2489,6 +2518,10 @@ func main() {
 					symbWall := time.Since(symbStart)
 					if e != nil {
 						panic(e)
+					}
+					if *rustPlannerMode == "adaptive-reuse" {
+						middlewareSelector.observe(selectedMode, len(block.Transactions), uint64(symbWall.Nanoseconds()))
+						symbWall = time.Since(symbStart)
 					}
 					if e := commitFinalizeState(symb.app); e != nil {
 						panic(e)
@@ -2502,20 +2535,22 @@ func main() {
 					symbPlan := symbRunner.LastPlan()
 					symbRec := Record{
 						SchemaVersion: 1, Dataset: *datasetLabel, Sample: sample, BlockNumber: block.BlockNumber,
-						Strategy: "cosmos-wasmd-symbgraph-rust", Workers: *workers, MatchedSerialNanos: serialNanos, HistoricalSerialNanos: serialNanos,
-						StrategyTotalNanos: uint64(symbWall.Nanoseconds()), PreConsensusNanos: symbStats.PreConsensusNanos, PostConsensusNanos: symbStats.PostConsensusNanos, Transactions: len(block.Transactions), ExecutionAttempts: symbStats.Attempts,
+						Strategy: "cosmos-wasmd-symbgraph-rust", Workers: *workers, MiddlewarePlanner: *rustPlannerMode, MiddlewareSelectedPlanner: selectedMode, MiddlewareSelectionReason: selectionReason, MiddlewareReplaySummary: symbDiag.MiddlewareReplaySummary, MiddlewareSelectionNanos: selectionNanos, SerialCommitVersion: symb.app.LastCommitID().Version, SerialCommitHash: hex.EncodeToString(symb.app.LastCommitID().Hash), MatchedSerialNanos: serialNanos, HistoricalSerialNanos: serialNanos,
+						StrategyTotalNanos: uint64(symbWall.Nanoseconds()), PreConsensusNanos: symbStats.PreConsensusNanos + selectionNanos, PostConsensusNanos: symbStats.PostConsensusNanos, Transactions: len(block.Transactions), ExecutionAttempts: symbStats.Attempts,
 						Reexecutions: symbStats.Reexecutions, SerialEquivalent: symbEq, SerialReferenceScope: "historical-block-order", ComputeMetric: cal.Metric, ComputeScale: *scale,
 						GoIterationsPerNano: *iterPerNs, CosmosSDKVersion: cosmosSDKVersion, WasmdVersion: wasmdVersion,
 						IAVLCacheSize: benchmarkIAVLCacheSize, IAVLSyncPruning: benchmarkIAVLSyncPruning, EvaluatorSHA256: evaluatorSHA256,
 						BaselineScope: rustRunnerOptions.Scope(), BlockSTMPreEstimate: false, SpeculatedTransactions: symbStats.Speculated,
-						ReusedTransactions: symbStats.Reused, ValidationNanos: symbDiag.ValidationNanos, ReplayExecutionNanos: symbDiag.ReplayExecutionNanos,
+						ConflictAnalysisNanos: symbStats.ConflictAnalysisNanos,
+						ReusedTransactions:    symbStats.Reused, ValidationNanos: symbDiag.ValidationNanos, ReplayExecutionNanos: symbDiag.ReplayExecutionNanos,
+						SchedulePairsMeasured: symbDiag.SchedulePairsMeasured, ScheduleTP: symbDiag.ScheduleTP, ScheduleFP: symbDiag.ScheduleFP, ScheduleFN: symbDiag.ScheduleFN,
 						SymbGraphVariant: symbDiag.Variant, SymbPlanNanos: symbDiag.PlanNanos, SymbPreexecutionNanos: symbDiag.PreexecutionNanos,
 						SymbBranchCreateNanos: symbDiag.BranchCreateNanos, SymbVisibilityNanos: symbDiag.VisibilityNanos,
 						SymbSpecExecutionNanos: symbDiag.SpecExecutionNanos, SymbDeltaCaptureNanos: symbDiag.DeltaCaptureNanos,
 						SymbMVCCPublishNanos: symbDiag.MVCCPublishNanos, SymbFeedbackBuildNanos: symbDiag.FeedbackBuildNanos,
 						SymbReconciliationNanos: symbDiag.ReconciliationNanos, SymbValidationNanos: symbDiag.ValidationNanos,
 						SymbReplayExecutionNanos: symbDiag.ReplayExecutionNanos, SymbRustFeedbackNanos: symbDiag.RustFeedbackNanos,
-						SymbDependencyEdges: symbDiag.DependencyEdges, SymbFeedbackPairs: symbDiag.FeedbackPairs,
+						SymbDependencyEdges: symbDiag.DependencyEdges, SymbFeedbackPairs: symbDiag.FeedbackPairs, SymbFeedbackObservations: symbDiag.FeedbackObservations,
 						SymbPhysicalCandidateEdges: symbDiag.PhysicalCandidateEdges, SymbLogicalCandidateEdges: symbDiag.LogicalCandidateEdges, SymbCompactCandidateGroups: symbDiag.CompactCandidateGroups,
 						SymbParentDependenciesBeforeReduction: symbDiag.ParentDependenciesBeforeReduction, SymbParentDependenciesElidedReduction: symbDiag.ParentDependenciesElidedReduction,
 						SymbInitialReady: symbDiag.InitialReady, SymbMaxReady: symbDiag.MaxReady, SymbAverageReady: symbDiag.AverageReady(),
@@ -2537,6 +2572,7 @@ func main() {
 						SymbOracleCriticalPath: symbDiag.OracleCriticalPath, SymbSerializationGap: symbDiag.SerializationGap,
 						SymbPlanRequestBuildNanos: symbDiag.PlanRequestBuildNanos, SymbPlanRequestMarshalNanos: symbDiag.PlanRequestMarshalNanos,
 						SymbPlanCGORoundTripNanos: symbDiag.PlanCGORoundTripNanos, SymbPlanResponseUnmarshalNanos: symbDiag.PlanResponseUnmarshalNanos,
+						SymbPlanResponseBytes: symbDiag.PlanResponseBytes, SymbOracleNanos: symbDiag.OracleNanos, SymbOracleMeasured: symbDiag.OracleMeasured,
 						SymbPlanRustDecodeNanos: symbDiag.PlanRustDecodeNanos, SymbPlanResolveComponentsNanos: symbDiag.PlanResolveComponentsNanos,
 						SymbPlanCandidateGraphNanos: symbDiag.PlanCandidateGraphNanos, SymbPlanSchedulerNanos: symbDiag.PlanSchedulerNanos,
 						SymbPlanProjectionNanos: symbDiag.PlanProjectionNanos, SymbPlanFeedbackPairsNanos: symbDiag.PlanFeedbackPairsNanos,

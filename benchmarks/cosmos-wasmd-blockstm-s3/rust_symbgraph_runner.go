@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -72,6 +73,8 @@ type RustSymbGraphRunner struct {
 	feedbackEnabled    bool
 	requireZeroReplay  bool
 	variantOverride    string
+	plannerMode        string
+	snapshotDiscovery  bool
 	last               policyRunStats
 	lastPlan           rustPlanResponse
 	lastFeedback       rustFeedbackResponse
@@ -333,7 +336,11 @@ func (r *RustSymbGraphRunner) preexecuteReadyDAG(
 				res := deliverTx(txs[job.index], nil, job.store, job.index, map[string]any{})
 				executionNanos := uint64(time.Since(executionStarted).Nanoseconds())
 				deltaStarted := time.Now()
-				delta, deltaErr := captureRustDelta(job.store)
+				var delta rustTxDelta
+				var deltaErr error
+				if !r.snapshotDiscovery {
+					delta, deltaErr = captureRustDelta(job.store)
+				}
 				deltaNanos := uint64(time.Since(deltaStarted).Nanoseconds())
 				if deltaErr != nil && (res == nil || res.Code == 0) {
 					res = &abci.ExecTxResult{Code: 1, Log: deltaErr.Error()}
@@ -363,6 +370,7 @@ func (r *RustSymbGraphRunner) preexecuteReadyDAG(
 	sort.Ints(ready)
 	diag.InitialReady = len(ready)
 	recordRustReady(diag, len(ready))
+	groupMasks := rustControlGroupMasks(plan.ControlGroups)
 	completedWords := make([]uint64, (count+63)/64)
 	completedSuccess := make([]bool, count)
 	receipts := make([]rustReadyReceipt, count)
@@ -383,18 +391,23 @@ func (r *RustSymbGraphRunner) preexecuteReadyDAG(
 			ready = ready[1:]
 			visibilityStarted := time.Now()
 			visible := rustVisibilityFromCompleted(completedWords, idx)
+			if r.snapshotDiscovery {
+				visible = rustVisibilityMask{}
+			} else if plan.ControlGroups != nil {
+				visible = rustRestrictGroupVisibility(visible, groupMasks[plan.ControlGroups[idx]])
+			}
 			diag.VisibilityNanos += uint64(time.Since(visibilityStarted).Nanoseconds())
 
 			branchStarted := time.Now()
 			var branch *trackingMultiStore
-			if r.options.Visibility == rustVisibilityMVCC {
+			if !r.snapshotDiscovery && r.options.Visibility == rustVisibilityMVCC {
 				branch = newTrackingMultiStoreWithMVCC(ms, &rustMvccReadView{versions: versions, canonicalIndex: idx, visibility: visible})
 			} else {
 				branch = newTrackingMultiStore(ms)
 			}
 			diag.BranchCreateNanos += uint64(time.Since(branchStarted).Nanoseconds())
 
-			if r.options.Visibility == rustVisibilityMaterialized {
+			if !r.snapshotDiscovery && r.options.Visibility == rustVisibilityMaterialized {
 				materializeStarted := time.Now()
 				for prior := 0; prior < idx; prior++ {
 					if !completedSuccess[prior] || !visible.contains(prior) {
@@ -435,7 +448,7 @@ func (r *RustSymbGraphRunner) preexecuteReadyDAG(
 		// which can replay it against all earlier committed writes. This mirrors
 		// the production Rust engine: failed receipts are not published into MVCC
 		// visibility, but they do complete their DAG node and unblock successors.
-		if speculativeSucceeded && r.options.Visibility == rustVisibilityMVCC {
+		if speculativeSucceeded && !r.snapshotDiscovery && r.options.Visibility == rustVisibilityMVCC {
 			publishStarted := time.Now()
 			versions.publish(receipt.index, receipt.delta)
 			diag.MVCCPublishNanos += uint64(time.Since(publishStarted).Nanoseconds())
@@ -542,6 +555,7 @@ func (r *RustSymbGraphRunner) reconcile(
 	causes := make([][]int, len(txs))
 	replayNanos := make([]uint64, len(txs))
 	writeIndex := newRustCanonicalWriteIndex()
+	footprints := make([]writeSet, len(txs))
 
 	for idx := range txs {
 		receipt := receipts[idx]
@@ -550,7 +564,7 @@ func (r *RustSymbGraphRunner) reconcile(
 		if r.options.Validation == rustValidationIndexed {
 			invalidating = writeIndex.invalidating(idx, receipt.store.tracker, receipt.visible, replayed)
 		} else {
-			invalidating = rustInvalidatingByScan(idx, receipt, finalTrackers, replayed)
+			invalidating = rustInvalidatingByScan(idx, receipt, footprints, replayed)
 		}
 		diag.ValidationNanos += uint64(time.Since(validationStarted).Nanoseconds())
 
@@ -561,7 +575,8 @@ func (r *RustSymbGraphRunner) reconcile(
 			}
 			results[idx] = receipt.result
 			finalTrackers[idx] = receipt.store.tracker
-			writeIndex.add(idx, receipt.store.tracker.writes)
+			footprints[idx] = receipt.store.tracker.writes
+			writeIndex.add(idx, footprints[idx])
 			continue
 		}
 
@@ -584,7 +599,8 @@ func (r *RustSymbGraphRunner) reconcile(
 		diag.ReplayExecutionNanos += replayNanos[idx]
 		results[idx] = res
 		finalTrackers[idx] = branch.tracker
-		writeIndex.add(idx, branch.tracker.writes)
+		footprints[idx] = rustReplayInvalidationWrites(branch.tracker.writes, receipt.store.tracker.writes)
+		writeIndex.add(idx, footprints[idx])
 	}
 	return results, finalTrackers, replayed, causes, replayNanos, time.Since(started), nil
 }
@@ -625,7 +641,33 @@ func (r *RustSymbGraphRunner) Run(ctx context.Context, ms storetypes.MultiStore,
 	diag := RustSymbGraphDiagnostics{Variant: variant}
 	var plan rustPlanResponse
 	var planningElapsed time.Duration
-	if r.fixedPlan != nil {
+	var acquisitionElapsed time.Duration
+	var acquisitionAttempts uint64
+	if r.plannerMode != "" && r.plannerMode != "symbolic" && r.plannerMode != "no-feedback" {
+		planningStarted := time.Now()
+		if r.plannerMode == "concrete-discovery" {
+			// Run each invocation once on the same committed snapshot, discard its
+			// speculative effects, and charge acquisition plus graph construction.
+			discovery := *r
+			discovery.snapshotDiscovery = true
+			var scratch RustSymbGraphDiagnostics
+			receipts, _, elapsed, err := discovery.preexecuteReadyDAG(ctx, ms, txs,
+				rustPlanResponse{TransactionCount: len(txs)}, deliverTx, &scratch)
+			if err != nil {
+				return nil, err
+			}
+			acquisitionElapsed = elapsed
+			acquisitionAttempts = uint64(len(txs))
+			plan = rustConcreteDiscoveryPlan(receipts)
+		} else {
+			var err error
+			plan, err = rustControlPlan(r.block, r.plannerMode)
+			if err != nil {
+				return nil, err
+			}
+		}
+		planningElapsed = time.Since(planningStarted)
+	} else if r.fixedPlan != nil {
 		plan = *r.fixedPlan
 		planningElapsed = time.Duration(r.fixedPlanNanos)
 	} else {
@@ -634,7 +676,7 @@ func (r *RustSymbGraphRunner) Run(ctx context.Context, ms storetypes.MultiStore,
 		}
 		planningStarted := time.Now()
 		var err error
-		plan, err = r.bridge.Plan(r.block, r.estimatedCosts)
+		plan, err = r.bridge.planWithFeedbackPairs(r.block, r.estimatedCosts, r.feedbackEnabled && r.options.Feedback == rustFeedbackProfile)
 		if err != nil {
 			return nil, err
 		}
@@ -643,6 +685,7 @@ func (r *RustSymbGraphRunner) Run(ctx context.Context, ms storetypes.MultiStore,
 		diag.PlanRequestMarshalNanos = plan.BridgeTimings.RequestMarshalNanos
 		diag.PlanCGORoundTripNanos = plan.BridgeTimings.CGORoundTripNanos
 		diag.PlanResponseUnmarshalNanos = plan.BridgeTimings.ResponseUnmarshalNanos
+		diag.PlanResponseBytes = plan.BridgeTimings.ResponseBytes
 		if plan.PlanningTimings != nil {
 			diag.PlanRustDecodeNanos = plan.PlanningTimings.RustDecodeNanos
 			diag.PlanResolveComponentsNanos = plan.PlanningTimings.ResolveComponentsNanos
@@ -708,7 +751,7 @@ func (r *RustSymbGraphRunner) Run(ctx context.Context, ms storetypes.MultiStore,
 			preTrackers[i] = receipts[i].store.tracker
 		}
 		if r.options.Feedback == rustFeedbackProfile {
-			preObservations = rustPairObservationsForPlanPairs(preTrackers, plan.FeedbackPairs, "pre_execution", func(_, _ int) bool { return true })
+			preObservations = rustProfileFeedbackObservations(preTrackers, plan, "pre_execution", func(_, _ int) bool { return true })
 		} else {
 			preObservations = rustPairObservations(preTrackers, "pre_execution", func(_, _ int) bool { return true })
 		}
@@ -721,9 +764,24 @@ func (r *RustSymbGraphRunner) Run(ctx context.Context, ms storetypes.MultiStore,
 		return nil, err
 	}
 	diag.ReconciliationNanos = uint64(reconciliationElapsed.Nanoseconds())
-	diag.OracleConflictEdges, diag.OracleCriticalPathTx, diag.OracleCriticalPathCost, diag.OracleDAGParallelism, diag.OracleCriticalPath = rustActualConflictOracle(finalTrackers, r.estimatedCosts)
-	if diag.DAGParallelism != 0 {
-		diag.SerializationGap = diag.OracleDAGParallelism / diag.DAGParallelism
+	if os.Getenv("BEACON_REPLAY_DIAGNOSTICS") == "1" {
+		diag.MiddlewareReplaySummary = middlewareReplaySummary(r.block, receipts, replayed, causes)
+	}
+	if os.Getenv("BEACON_SCHEDULE_PAIR_DIAGNOSTICS") == "1" {
+		diag.SchedulePairsMeasured = true
+		diag.ScheduleTP, diag.ScheduleFP, diag.ScheduleFN = rustSchedulePairCounts(plan, finalTrackers)
+	}
+	// Legacy experiments retain the oracle by default. The matched native
+	// experiment disables it for ALL timed strategies, and enables it in the
+	// separate diagnostic pass. It is not part of reconciliation or feedback.
+	if os.Getenv("BEACON_HINDSIGHT_ORACLE") != "0" || diag.SchedulePairsMeasured {
+		oracleStarted := time.Now()
+		diag.OracleMeasured = true
+		diag.OracleConflictEdges, diag.OracleCriticalPathTx, diag.OracleCriticalPathCost, diag.OracleDAGParallelism, diag.OracleCriticalPath = rustActualConflictOracle(finalTrackers, r.estimatedCosts)
+		diag.OracleNanos = uint64(time.Since(oracleStarted).Nanoseconds())
+		if diag.DAGParallelism != 0 {
+			diag.SerializationGap = diag.OracleDAGParallelism / diag.DAGParallelism
+		}
 	}
 
 	replayCount := uint64(0)
@@ -750,12 +808,15 @@ func (r *RustSymbGraphRunner) Run(ctx context.Context, ms storetypes.MultiStore,
 	if r.feedbackEnabled {
 		feedbackBuildStarted := time.Now()
 		var replayObservations []rustPairObservation
-		if r.options.Feedback == rustFeedbackProfile {
-			replayObservations = rustPairObservationsForPlanPairs(finalTrackers, plan.FeedbackPairs, "replay", func(i, j int) bool { return replayed[i] || replayed[j] })
-		} else {
-			replayObservations = rustPairObservations(finalTrackers, "replay", func(i, j int) bool { return replayed[i] || replayed[j] })
+		if replayCount != 0 {
+			if r.options.Feedback == rustFeedbackProfile {
+				replayObservations = rustProfileFeedbackObservations(finalTrackers, plan, "replay", func(i, j int) bool { return replayed[i] || replayed[j] })
+			} else {
+				replayObservations = rustPairObservations(finalTrackers, "replay", func(i, j int) bool { return replayed[i] || replayed[j] })
+			}
 		}
 		observations := append(preObservations, replayObservations...)
+		diag.FeedbackObservations = len(observations)
 		replayAttributions := buildReplayAttributions(finalTrackers, causes, replayNanos)
 		diag.FeedbackBuildNanos += uint64(time.Since(feedbackBuildStarted).Nanoseconds())
 
@@ -782,13 +843,14 @@ func (r *RustSymbGraphRunner) Run(ctx context.Context, ms storetypes.MultiStore,
 	}
 
 	r.last = policyRunStats{
-		Attempts:           uint64(len(txs)) + replayCount,
-		Reexecutions:       replayCount,
-		Speculated:         uint64(len(txs)),
-		Reused:             uint64(len(txs)) - replayCount,
-		Replayed:           replayCount,
-		PreConsensusNanos:  uint64((planningElapsed + preexecutionElapsed).Nanoseconds()),
-		PostConsensusNanos: uint64(reconciliationElapsed.Nanoseconds()),
+		Attempts:              uint64(len(txs)) + replayCount + acquisitionAttempts,
+		Reexecutions:          replayCount,
+		Speculated:            uint64(len(txs)),
+		Reused:                uint64(len(txs)) - replayCount,
+		Replayed:              replayCount,
+		PreConsensusNanos:     uint64((planningElapsed + preexecutionElapsed).Nanoseconds()),
+		PostConsensusNanos:    uint64(reconciliationElapsed.Nanoseconds()),
+		ConflictAnalysisNanos: uint64(acquisitionElapsed.Nanoseconds()),
 	}
 	r.lastDiagnostics = diag
 	return results, ctx.Err()

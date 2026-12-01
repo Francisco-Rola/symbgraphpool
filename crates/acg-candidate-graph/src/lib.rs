@@ -1442,6 +1442,39 @@ fn materialize_atomic_equivalence_groups(
     Ok(true)
 }
 
+// Do not prune False pairs when historical evidence permits them to materialize.
+// This helper also provides an opt-in differential check on the actual benchmark inputs.
+fn indexed_static_pairs(
+    predicate: &CompiledPredicate,
+    left: &[(InstanceId, &InputBindings)],
+    right: &[(InstanceId, &InputBindings)],
+    same_bucket: bool,
+    mode: StaticMaterialization<'_>,
+) -> Option<Vec<(usize, usize, PredicateResult)>> {
+    if mode.has_candidate_miss_history()
+        || std::env::var("BEACON_DISABLE_INDEXED_PREDICATES").as_deref() == Ok("1")
+    {
+        return None;
+    }
+    let indexed = predicate.indexed_nonfalse_pairs(left, right, same_bucket)?;
+    if std::env::var("BEACON_VERIFY_INDEXED_PREDICATES").as_deref() == Ok("1") {
+        let mut scalar = Vec::new();
+        for (i, &(left_instance, left_bindings)) in left.iter().enumerate() {
+            for (j, &(right_instance, right_bindings)) in right.iter().enumerate() {
+                if same_bucket && j <= i {
+                    continue;
+                }
+                let result = predicate.evaluate(left_instance, left_bindings, right_instance, right_bindings);
+                if result != PredicateResult::False {
+                    scalar.push((i, j, result));
+                }
+            }
+        }
+        assert_eq!(indexed, scalar, "indexed predicate differs from scalar evaluation");
+    }
+    Some(indexed)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn materialize_atomic_same_bucket_pairs(
     transactions: &[AtomicCandidateTransaction],
@@ -1453,6 +1486,17 @@ fn materialize_atomic_same_bucket_pairs(
     conflict_kinds: ConflictKinds,
     mode: StaticMaterialization<'_>,
 ) {
+    let bindings: Vec<_> = bucket.iter().map(|&reference| {
+        let component = atomic_component(transactions, reference);
+        (component.instance_id, &component.input_bindings)
+    }).collect();
+    if let Some(pairs) = indexed_static_pairs(predicate, &bindings, &bindings, true, mode) {
+        for (i, j, result) in pairs {
+            maybe_materialize_atomic_static_pair(transactions, evidence, logical_component_edges,
+                predicate, bucket[i], bucket[j], provenance, conflict_kinds, mode, Some(result));
+        }
+        return;
+    }
     for (left_offset, &left) in bucket.iter().enumerate() {
         for &right in bucket.iter().skip(left_offset + 1) {
             maybe_materialize_atomic_static_pair(
@@ -1465,6 +1509,7 @@ fn materialize_atomic_same_bucket_pairs(
                 provenance,
                 conflict_kinds,
                 mode,
+                None,
             );
         }
     }
@@ -1482,6 +1527,21 @@ fn materialize_atomic_cross_bucket_pairs(
     conflict_kinds: ConflictKinds,
     mode: StaticMaterialization<'_>,
 ) {
+    let left_bindings: Vec<_> = left_bucket.iter().map(|&reference| {
+        let component = atomic_component(transactions, reference);
+        (component.instance_id, &component.input_bindings)
+    }).collect();
+    let right_bindings: Vec<_> = right_bucket.iter().map(|&reference| {
+        let component = atomic_component(transactions, reference);
+        (component.instance_id, &component.input_bindings)
+    }).collect();
+    if let Some(pairs) = indexed_static_pairs(predicate, &left_bindings, &right_bindings, false, mode) {
+        for (i, j, result) in pairs {
+            maybe_materialize_atomic_static_pair(transactions, evidence, logical_component_edges,
+                predicate, left_bucket[i], right_bucket[j], provenance, conflict_kinds, mode, Some(result));
+        }
+        return;
+    }
     for &left in left_bucket {
         for &right in right_bucket {
             maybe_materialize_atomic_static_pair(
@@ -1494,6 +1554,7 @@ fn materialize_atomic_cross_bucket_pairs(
                 provenance,
                 conflict_kinds,
                 mode,
+                None,
             );
         }
     }
@@ -1510,18 +1571,19 @@ fn maybe_materialize_atomic_static_pair(
     provenance: EdgeProvenance,
     conflict_kinds: ConflictKinds,
     mode: StaticMaterialization<'_>,
+    evaluated: Option<PredicateResult>,
 ) {
     if left.parent == right.parent {
         return;
     }
     let left_component = atomic_component(transactions, left);
     let right_component = atomic_component(transactions, right);
-    let result = predicate.evaluate(
+    let result = evaluated.unwrap_or_else(|| predicate.evaluate(
         left_component.instance_id,
         &left_component.input_bindings,
         right_component.instance_id,
         &right_component.input_bindings,
-    );
+    ));
     if !mode.should_materialize(result) {
         return;
     }
@@ -1829,6 +1891,17 @@ fn materialize_same_bucket_pairs(
     bucket: &[TxIndex],
     mode: StaticMaterialization<'_>,
 ) -> Result<(), CandidateGraphError> {
+    let bindings: Vec<_> = bucket.iter().map(|index| {
+        let transaction = &transactions[index.0 as usize];
+        (transaction.instance_id, &transaction.input_bindings)
+    }).collect();
+    if let Some(pairs) = indexed_static_pairs(predicate, &bindings, &bindings, true, mode) {
+        for (i, j, result) in pairs {
+            maybe_materialize_static_edge(transactions, edges, profile_edge, predicate,
+                bucket[i], bucket[j], mode, Some(result))?;
+        }
+        return Ok(());
+    }
     for (left_offset, &left_index) in bucket.iter().enumerate() {
         for &right_index in bucket.iter().skip(left_offset + 1) {
             maybe_materialize_static_edge(
@@ -1839,6 +1912,7 @@ fn materialize_same_bucket_pairs(
                 left_index,
                 right_index,
                 mode,
+                None,
             )?;
         }
     }
@@ -1854,6 +1928,21 @@ fn materialize_cross_bucket_pairs(
     right_bucket: &[TxIndex],
     mode: StaticMaterialization<'_>,
 ) -> Result<(), CandidateGraphError> {
+    let left_bindings: Vec<_> = left_bucket.iter().map(|index| {
+        let transaction = &transactions[index.0 as usize];
+        (transaction.instance_id, &transaction.input_bindings)
+    }).collect();
+    let right_bindings: Vec<_> = right_bucket.iter().map(|index| {
+        let transaction = &transactions[index.0 as usize];
+        (transaction.instance_id, &transaction.input_bindings)
+    }).collect();
+    if let Some(pairs) = indexed_static_pairs(predicate, &left_bindings, &right_bindings, false, mode) {
+        for (i, j, result) in pairs {
+            maybe_materialize_static_edge(transactions, edges, profile_edge, predicate,
+                left_bucket[i], right_bucket[j], mode, Some(result))?;
+        }
+        return Ok(());
+    }
     for &left_index in left_bucket {
         for &right_index in right_bucket {
             maybe_materialize_static_edge(
@@ -1864,6 +1953,7 @@ fn materialize_cross_bucket_pairs(
                 left_index,
                 right_index,
                 mode,
+                None,
             )?;
         }
     }
@@ -1878,15 +1968,16 @@ fn maybe_materialize_static_edge(
     left_index: TxIndex,
     right_index: TxIndex,
     mode: StaticMaterialization<'_>,
+    evaluated: Option<PredicateResult>,
 ) -> Result<(), CandidateGraphError> {
     let left = &transactions[left_index.0 as usize];
     let right = &transactions[right_index.0 as usize];
-    let result = predicate.evaluate(
+    let result = evaluated.unwrap_or_else(|| predicate.evaluate(
         left.instance_id,
         &left.input_bindings,
         right.instance_id,
         &right.input_bindings,
-    );
+    ));
     if !mode.should_materialize(result) {
         return Ok(());
     }

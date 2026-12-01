@@ -89,6 +89,17 @@ func (s *cgoRustScheduler) plan(request rustPlanRequest) (rustPlanResponse, erro
 	if err := json.Unmarshal(cBufferBytes(out), &response); err != nil {
 		return rustPlanResponse{}, fmt.Errorf("decode Rust ACG plan: %w", err)
 	}
+	if response.FeedbackPairRuns != nil {
+		if len(response.FeedbackPairs) != 0 {
+			return rustPlanResponse{}, fmt.Errorf("Rust ACG returned both feedback-pair encodings")
+		}
+		response.FeedbackPairs, err = expandRustFeedbackPairRuns(response.TransactionCount, response.FeedbackPairRuns)
+		if err != nil {
+			return rustPlanResponse{}, err
+		}
+		response.FeedbackPairRuns = nil
+	}
+	timings.ResponseBytes = uint64(out.len)
 	timings.ResponseUnmarshalNanos = uint64(time.Since(unmarshalStarted).Nanoseconds())
 	response.BridgeTimings = timings
 	return response, nil

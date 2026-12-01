@@ -161,13 +161,19 @@ func (o RustSymbGraphRunnerOptions) Scope() string {
 }
 
 type RustSymbGraphDiagnostics struct {
-	Variant string
+	SchedulePairsMeasured              bool
+	ScheduleTP, ScheduleFP, ScheduleFN uint64
+	Variant                            string
+	MiddlewareReplaySummary            string
 
 	PlanNanos                         uint64
 	PlanRequestBuildNanos             uint64
 	PlanRequestMarshalNanos           uint64
 	PlanCGORoundTripNanos             uint64
 	PlanResponseUnmarshalNanos        uint64
+	PlanResponseBytes                 uint64
+	OracleNanos                       uint64
+	OracleMeasured                    bool
 	PlanRustDecodeNanos               uint64
 	PlanResolveComponentsNanos        uint64
 	PlanCandidateGraphNanos           uint64
@@ -189,6 +195,7 @@ type RustSymbGraphDiagnostics struct {
 	RustFeedbackNanos                 uint64
 	DependencyEdges                   int
 	FeedbackPairs                     int
+	FeedbackObservations              int
 	PhysicalCandidateEdges            int
 	LogicalCandidateEdges             int
 	CompactCandidateGroups            int
