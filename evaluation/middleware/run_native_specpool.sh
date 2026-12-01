@@ -10,6 +10,8 @@ case "$PAPER_EVAL_PROFILE" in
  *) echo 'Use smoke, debug or paper' >&2; exit 2;;
 esac
 BLOCKS="${BLOCKS_OVERRIDE:-$DEF_BLOCKS}"; TX="${TX_OVERRIDE:-$DEF_TX}"; SAMPLES="${SAMPLES_OVERRIDE:-$DEF_SAMPLES}"; WORKERS="${WORKERS_OVERRIDE:-$DEF_WORKERS}"
+PAIR_SAMPLES="${MW_PAIR_SAMPLES:-1}"
+[[ "$PAIR_SAMPLES" =~ ^[1-5]$ ]] || { echo "Invalid MW_PAIR_SAMPLES (expected 1-5)" >&2; exit 2; }
 OUT="${OUT:-$ROOT/benchmark-results/middleware-native-$(date -u +%Y%m%dT%H%M%SZ)}"
 OUT="$(realpath -m "$OUT")"; [[ ! -e "$OUT" ]] || { echo "Choose a fresh OUT: $OUT" >&2; exit 2; }
 mkdir -p "$OUT/inputs"
@@ -85,7 +87,7 @@ printf 'blocks=%s\ntransactions=%s\nsamples=%s\nworkers=%s\nmodes=%s\ntiming_ora
 printf 'disable_indexed_predicates=%s\nverify_indexed_predicates=%s\n' "${BEACON_DISABLE_INDEXED_PREDICATES:-0}" "${BEACON_VERIFY_INDEXED_PREDICATES:-0}" >> "$OUT/design.txt"
 printf 'native_mix_only=%s\nnative_mix_profile_variant=%s\n' "$NATIVE_MIX_ONLY" "$PROFILE_VARIANT" >> "$OUT/design.txt"
 printf 'conflictlab_only=%s\nconflictlab_lanes=%s\nconflictlab_work_iterations=%s\nconflictlab_storage_rounds=%s\n' "$CONFLICTLAB_ONLY" "$CL_LANES" "$CL_WORK" "$CL_STORAGE_ROUNDS" >> "$OUT/design.txt"
-printf 'replay_diagnostics=%s\nhistory_diagnostics=%s\npair_modes=%s\n' "${BEACON_REPLAY_DIAGNOSTICS:-0}" "${MW_HISTORY_DIAGNOSTICS:-0}" "${MW_PAIR_MODES:-contract-reuse symbolic}" >> "$OUT/design.txt"
+printf 'replay_diagnostics=%s\nhistory_diagnostics=%s\npair_modes=%s\npair_samples=%s\n' "${BEACON_REPLAY_DIAGNOSTICS:-0}" "${MW_HISTORY_DIAGNOSTICS:-0}" "${MW_PAIR_MODES:-contract-reuse symbolic}" "$PAIR_SAMPLES" >> "$OUT/design.txt"
 if [[ "$PAPER_EVAL_PROFILE" == paper && "${BEACON_REPLAY_DIAGNOSTICS:-0}" == 1 ]]; then echo 'Disable replay diagnostics for publication timing.' >&2; exit 2; fi
 if [[ "$PAPER_EVAL_PROFILE" == paper && "${BEACON_VERIFY_INDEXED_PREDICATES:-0}" == 1 ]]; then echo 'Disable indexed differential checks for paper timing.' >&2; exit 2; fi
 if [[ "${PREPARE_ONLY:-0}" == 1 ]]; then echo "Prepared inputs: $OUT"; exit 0; fi
@@ -135,7 +137,7 @@ if [[ "${RUN_PAIR_DIAGNOSTICS:-1}" == 1 ]]; then
  pair_modes="${MW_PAIR_MODES:-contract-reuse symbolic}"
  for mode in $pair_modes; do case "$mode" in contract-reuse|symbolic|no-feedback) ;; *) echo "Unsupported pair mode: $mode" >&2; exit 2;; esac; done
  if [[ "$BEACON_HISTORY_DIAGNOSTICS" == 1 && " $pair_modes " != *" no-feedback "* ]]; then echo 'History diagnostics require no-feedback in MW_PAIR_MODES' >&2; exit 2; fi
- for name in "${DATASETS[@]}"; do run_set "$name" "$OUT/pairs/$name" "${DIAG_WORKERS:-${WORKERS##*,}}" 1 "$pair_modes"; done
+ for name in "${DATASETS[@]}"; do run_set "$name" "$OUT/pairs/$name" "${DIAG_WORKERS:-${WORKERS##*,}}" "$PAIR_SAMPLES" "$pair_modes"; done
 fi
 sha256sum -c "$OUT/inputs.sha256" >/dev/null
 (cd "$NATIVE_PROFILES" && sha256sum -c "$OUT/profiles.sha256" >/dev/null)

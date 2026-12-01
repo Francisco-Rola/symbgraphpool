@@ -41,3 +41,9 @@ mw-paper-primary-initial-compact.tar.gz
 /BEACON_remaining_experiments.patch
 /mw-*-compact.tar.gz
 /benchmark-results/
+
+# Final Middleware campaign artifacts
+/BEACON_final_diagnostic_repetitions.patch
+/BEACON_final_campaign.sh
+/mw-*-compact.tar.gz
+/benchmark-results/
