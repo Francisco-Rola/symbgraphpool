@@ -16,7 +16,11 @@ for phase in ('timing','pairs'):
         o=dict(dataset=dataset,mode=mode,workers=workers,samples=len(rs))
         for key in rs[0]:
             if key in ('dataset','mode','workers','sample'): continue
-            vs=[float(r[key]) for r in rs if r[key]!='']
+            if key == 'feedback_after_commit':
+                # Preserve raw booleans in samples; aggregate as a 0/1 fraction.
+                vs=[{'False': 0.0, 'True': 1.0}[r[key]] for r in rs if r[key]!='']
+            else:
+                vs=[float(r[key]) for r in rs if r[key]!='']
             if vs: o[key+'_mean']=statistics.mean(vs);o[key+'_sd']=statistics.stdev(vs) if len(vs)>1 else ''
         output.append(o)
     fields=list(dict.fromkeys(k for r in output for k in r))
