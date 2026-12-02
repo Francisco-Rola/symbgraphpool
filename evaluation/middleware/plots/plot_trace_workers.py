@@ -30,9 +30,9 @@ def main():
     # S1/S4 remain separate, not averaged or conflated with native experiments.
     fig,axs=plt.subplots(1,2,figsize=(7.1,2.1),layout='constrained')
     for ax,(ds,d) in zip(axs,frames.items()):
-        q=d[d.workers==4]
+        q=d[(d.workers==4)&(d.consensus_window_ms<=300)]
         for mode,label,col,marker in STYLES:
             a1=q[q.label==mode].pivot(index='consensus_window_ms',columns='sample',values='overlap_tail_x');plot.err(ax,a1.index,a1.values,color=col,marker=marker,label=label)
-        ax.axvspan(250,300,color='#CCCCCC',alpha=.3);ax.set(xlabel='Ordering window (ms)',ylabel='Tail speedup (×)',title=ds,yscale='log');ax.grid(axis='y',alpha=.2)
+        ax.axvspan(250,300,color='#CCCCCC',alpha=.3);ax.set(xlim=(0,300),xticks=[0,50,100,150,200,250,300],xlabel='Ordering window (ms)',ylabel='Tail speedup (×)',title=ds,yscale='log');ax.grid(axis='y',alpha=.2)
     axs[1].legend(frameon=False,loc='lower center',bbox_to_anchor=(-.05,1.05),ncol=5,handlelength=1.1,columnspacing=.8);plot.save(fig,'trace-window')
 if __name__=='__main__':main()

@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"; cd "$ROOT"
 export SAMPLES_OVERRIDE="${SAMPLES_OVERRIDE:-1}" MW_RUN_TAG="${MW_RUN_TAG:-redesign1}"
 export MW_PAIR_SAMPLES="$SAMPLES_OVERRIDE" MW_GRID_SCOPE=initial MW_FEATURE_WORKERS=4
-export MW_SCALE_FULL_MAX="${MW_SCALE_FULL_MAX:-1024}" MW_PROBE_TIMEOUT="${MW_PROBE_TIMEOUT:-180}"
+export MW_SCALE_FULL_MAX="${MW_SCALE_FULL_MAX:-1024}" MW_PROBE_TIMEOUT="${MW_PROBE_TIMEOUT:-180}" MW_SCALE_HOT_MAX="${MW_SCALE_HOT_MAX:-6144}"
 export MW_SKIP_NATIVE_MIX=1 MW_NATIVE_MIX_ONLY=0 MW_NATIVE_MIX_GRID=0 MW_NATIVE_MIX_PROFILE_VARIANT=original
 export MW_NATIVE_GRANULARITY=fine MW_DIAGNOSTICS_ONLY=0 MW_FULL_BASELINES=0
 export MW_HOT_GRID='0 9000' MW_CL_LANES='1 6 24 96 384' MW_CL_WORK_ITERATIONS=131072 MW_CL_STORAGE_ROUNDS=3
@@ -15,7 +15,7 @@ export VEGETA_S3_RUST_ACG_DEPENDENCY_DIAGNOSTICS=0
 export MW_PAIRED_DIVERGENCE=1 MW_PERSISTENT_FAULT=1
 export PAPER_EVAL_PROFILE=paper TX_OVERRIDE=384 BLOCKS_OVERRIDE=20 WORKERS_OVERRIDE=4
 export RUN_PAIR_DIAGNOSTICS=0 DIAG_WORKERS=4 MODES='contract-reuse symbolic' MW_PAIR_MODES='contract-reuse symbolic'
-export PAPER_EVAL_CONSENSUS_WINDOW_MS=300 PAPER_EVAL_CONSENSUS_WINDOWS_MS='0,25,50,100,150,250,300,500,750,1000'
+export PAPER_EVAL_CONSENSUS_WINDOW_MS=300 PAPER_EVAL_CONSENSUS_WINDOWS_MS='0,25,50,75,100,125,150,175,200,225,250,275,300,500,750,1000'
 export EVAL_WASMD_IAVL_CACHE_SIZE=0 EVAL_WASMD_IAVL_SYNC_PRUNING=1
 unset ITER_PER_NS EVAL_WASMD_ONLY_STRATEGY
 # Do not inherit tuning from a debug session.
@@ -71,7 +71,7 @@ case "${1:-all}" in
   ;;
  verify-large|scalability)
   dest="$ROOT/benchmark-results/mw-remaining-$MW_RUN_TAG-$1"
-  args=(--samples "$SAMPLES_OVERRIDE" --full-max "$MW_SCALE_FULL_MAX" --timeout "$MW_PROBE_TIMEOUT" --workloads cl-serial cl-24 cl-independent mw-uniform mw-hot)
+  args=(--samples "$SAMPLES_OVERRIDE" --full-max "$MW_SCALE_FULL_MAX" --hot-max "$MW_SCALE_HOT_MAX" --allow-dense-resource-limits --timeout "$MW_PROBE_TIMEOUT" --workloads cl-serial cl-24 cl-independent mw-uniform mw-hot)
   if [[ "$1" == verify-large ]]; then
    export BEACON_VERIFY_INDEXED_PREDICATES=1
    args=(--samples 1 --sizes 2048 4096 --full-max 0 --timeout "$MW_PROBE_TIMEOUT" --workloads mw-uniform)

@@ -194,6 +194,8 @@ type RustSymbGraphDiagnostics struct {
 	DeltaCaptureNanos                 uint64
 	MVCCPublishNanos                  uint64
 	FeedbackBuildNanos                uint64
+	FeedbackPreBuildNanos             uint64
+	FeedbackPostBuildNanos            uint64
 	ReconciliationNanos               uint64
 	ValidationNanos                   uint64
 	ReplayExecutionNanos              uint64

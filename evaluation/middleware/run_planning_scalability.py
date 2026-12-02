@@ -21,14 +21,14 @@ def digest(path):
     return h.hexdigest()
 
 
-def configs(sizes):
+def configs(sizes, hot_max=1024):
     for n in sizes:
         for label, lanes in [('cl-serial', 1), ('cl-24', min(24, n)), ('cl-independent', n)]:
             yield dict(workload=label, n=n, lanes=lanes, hot_bps=None)
         yield dict(workload='mw-uniform', n=n, lanes=None, hot_bps=0)
         # Dense non-compact warehouse graphs are much more memory intensive.
         # The default hot sweep is deliberately bounded, not silently censored.
-        if n <= 1024:
+        if n <= hot_max:
             yield dict(workload='mw-hot', n=n, lanes=None, hot_bps=9000)
     yield dict(workload='native-mix', n=384, lanes=None, hot_bps=None)
 
@@ -104,6 +104,9 @@ def main():
     p.add_argument('--sizes', nargs='+', type=int, default=[32,128,384,512,1024,2048,4096,6144])
     p.add_argument('--workloads', nargs='+', choices=['cl-serial','cl-24','cl-independent','mw-uniform','mw-hot','native-mix'])
     p.add_argument('--full-max', type=int, default=1024)
+    p.add_argument('--hot-max', type=int, default=1024)
+    p.add_argument('--allow-dense-resource-limits', action='store_true',
+                   help='retain timeout/killed results for MW-H above 1024; fail other errors')
     p.add_argument('--timeout', type=int, default=180)
     p.add_argument('--prepare-only', action='store_true')
     a = p.parse_args()
@@ -111,10 +114,10 @@ def main():
         p.error('positive, distinct sizes and positive samples/timeout required')
     out = a.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    grid = [c for c in configs(a.sizes) if not a.workloads or c['workload'] in a.workloads]
+    grid = [c for c in configs(a.sizes,a.hot_max) if not a.workloads or c['workload'] in a.workloads]
     if not grid: p.error('empty planning grid')
     (out / 'design.json').write_text(json.dumps(dict(samples=a.samples, sizes=a.sizes, full_max=a.full_max,
-        timeout_seconds=a.timeout, equal_cost_hints=1, feedback_learning=False, hot_max=1024, configs=grid), indent=2)+'\n')
+        timeout_seconds=a.timeout, equal_cost_hints=1, feedback_learning=False, hot_max=a.hot_max, allow_dense_resource_limits=a.allow_dense_resource_limits, configs=grid), indent=2)+'\n')
     inputs = [(c, generate(out,c)) for c in grid]
     with (out / 'inputs.sha256').open('w') as f:
         for path in sorted((out/'inputs').rglob('*')):
@@ -164,7 +167,8 @@ def main():
     failures=sum(r['status']!='ok' for r in rows)
     print(f'{len(rows)} planning probes, {failures} failures; {archive}')
     # Retain timeout/OOM evidence in the archive, and signal incompleteness.
-    if failures: raise SystemExit(1)
+    if any(r['status'] != 'ok' and not (a.allow_dense_resource_limits and r['workload']=='mw-hot' and r['n']>1024 and r['status']=='timeout-or-killed') for r in rows):
+        raise SystemExit(1)
 
 
 if __name__ == '__main__':

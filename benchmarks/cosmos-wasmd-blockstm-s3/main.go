@@ -266,6 +266,8 @@ type Record struct {
 	SymbDeltaCaptureNanos                 uint64                `json:"symb_delta_capture_nanos,omitempty"`
 	SymbMVCCPublishNanos                  uint64                `json:"symb_mvcc_publish_nanos,omitempty"`
 	SymbFeedbackBuildNanos                uint64                `json:"symb_feedback_build_nanos,omitempty"`
+	SymbFeedbackPreBuildNanos             uint64                `json:"symb_feedback_pre_build_nanos"`
+	SymbFeedbackPostBuildNanos            uint64                `json:"symb_feedback_post_build_nanos"`
 	SymbReconciliationNanos               uint64                `json:"symb_reconciliation_nanos,omitempty"`
 	SymbValidationNanos                   uint64                `json:"symb_validation_nanos,omitempty"`
 	SymbReplayExecutionNanos              uint64                `json:"symb_replay_execution_nanos,omitempty"`
@@ -2566,6 +2568,7 @@ func main() {
 						SymbBranchCreateNanos: symbDiag.BranchCreateNanos, SymbVisibilityNanos: symbDiag.VisibilityNanos,
 						SymbSpecExecutionNanos: symbDiag.SpecExecutionNanos, SymbDeltaCaptureNanos: symbDiag.DeltaCaptureNanos,
 						SymbMVCCPublishNanos: symbDiag.MVCCPublishNanos, SymbFeedbackBuildNanos: symbDiag.FeedbackBuildNanos,
+						SymbFeedbackPreBuildNanos: symbDiag.FeedbackPreBuildNanos, SymbFeedbackPostBuildNanos: symbDiag.FeedbackPostBuildNanos,
 						SymbReconciliationNanos: symbDiag.ReconciliationNanos, SymbValidationNanos: symbDiag.ValidationNanos,
 						SymbReplayExecutionNanos: symbDiag.ReplayExecutionNanos, SymbRustFeedbackNanos: symbDiag.RustFeedbackNanos,
 						SymbDependencyEdges: symbDiag.DependencyEdges, SymbFeedbackPairs: symbDiag.FeedbackPairs, SymbFeedbackObservations: symbDiag.FeedbackObservations,

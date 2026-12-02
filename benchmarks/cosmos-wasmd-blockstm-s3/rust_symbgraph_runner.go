@@ -756,7 +756,8 @@ func (r *RustSymbGraphRunner) Run(ctx context.Context, ms storetypes.MultiStore,
 			preObservations = rustPairObservations(preTrackers, "pre_execution", func(_, _ int) bool { return true })
 		}
 		serialization = rustSerializationFeedback(plan, completedAt)
-		diag.FeedbackBuildNanos += uint64(time.Since(feedbackBuildStarted).Nanoseconds())
+		diag.FeedbackPreBuildNanos = uint64(time.Since(feedbackBuildStarted).Nanoseconds())
+		diag.FeedbackBuildNanos += diag.FeedbackPreBuildNanos
 	}
 
 	results, finalTrackers, replayed, causes, replayNanos, reconciliationElapsed, err := r.reconcile(ms, txs, receipts, deliverTx, &diag)
@@ -851,7 +852,8 @@ func (r *RustSymbGraphRunner) Run(ctx context.Context, ms storetypes.MultiStore,
 		observations := append(preObservations, replayObservations...)
 		diag.FeedbackObservations = len(observations)
 		replayAttributions := buildReplayAttributions(finalTrackers, causes, replayNanos)
-		diag.FeedbackBuildNanos += uint64(time.Since(feedbackBuildStarted).Nanoseconds())
+		diag.FeedbackPostBuildNanos = uint64(time.Since(feedbackBuildStarted).Nanoseconds())
+		diag.FeedbackBuildNanos += diag.FeedbackPostBuildNanos
 
 		rustFeedbackStarted := time.Now()
 		feedback, err := r.bridge.Feedback(rustFeedbackRequest{
