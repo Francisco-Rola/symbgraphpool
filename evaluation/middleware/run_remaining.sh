@@ -13,7 +13,7 @@ PREP="${PREPARE_ONLY:-0}"
 [[ "$SCOPE" == initial || "$SCOPE" == full ]] || { echo 'MW_GRID_SCOPE must be initial or full' >&2; exit 2; }
 if [[ "$PREP" == 1 ]]; then TAG="${TAG}-prepare"; fi
 mkdir -p "$BASE"
-usage() { echo 'Usage: bash evaluation/middleware/run_remaining.sh [all|verify|controls|scalability|granularity|recovery|adaptation|divergence|semantics|compaction|block-size|primary|complexity|nft]'; }
+usage() { echo 'Usage: bash evaluation/middleware/run_remaining.sh [all|verify|controls|scalability|granularity|recovery|adaptation|divergence|semantics|compaction|block-size|primary|complexity|nft|mix]'; }
 stage="${1:-all}"
 [[ $# -le 1 ]] || { usage; exit 2; }
 if [[ "$stage" == --help || "$stage" == -h ]]; then usage; exit 0; fi
@@ -30,7 +30,7 @@ if [[ "$stage" == all ]]; then
   done
   exit "${failed:-0}"
 fi
-case "$stage" in verify|controls|scalability|granularity|recovery|adaptation|divergence|semantics|compaction|block-size|primary|complexity|nft) ;; *) usage; exit 2;; esac
+case "$stage" in verify|controls|scalability|granularity|recovery|adaptation|divergence|semantics|compaction|block-size|primary|complexity|nft|mix) ;; *) usage; exit 2;; esac
 OUT="$BASE/mw-remaining-$TAG-$stage"
 [[ ! -e "$OUT" ]] || { echo "Already exists: $OUT. Use a fresh MW_RUN_TAG." >&2; exit 2; }
 if [[ "$PREP" != 1 && -n "$(git status --porcelain)" ]]; then
@@ -41,7 +41,7 @@ export BEACON_VERIFY_INDEXED_PREDICATES=0 BEACON_DISABLE_INDEXED_PREDICATES=0
 export BEACON_VERIFY_SPARSE_FEEDBACK=0 BEACON_LEGACY_PROFILE_FEEDBACK=0
 export BEACON_HINDSIGHT_ORACLE=0 BEACON_REPLAY_DIAGNOSTICS=0 BEACON_HISTORY_DIAGNOSTICS=0
 export BEACON_SCHEDULE_PAIR_DIAGNOSTICS=0 VEGETA_S3_RUST_ACG_DEPENDENCY_DIAGNOSTICS=0
-export MW_NATIVE_MIX_ONLY=0 MW_CONFLICTLAB_ONLY=0 MW_NATIVE_MIX_PROFILE_VARIANT=original
+export MW_NATIVE_MIX_ONLY=0 MW_NATIVE_MIX_GRID=0 MW_CONFLICTLAB_ONLY=0 MW_NATIVE_MIX_PROFILE_VARIANT=original
 export MW_CL_LANES='1 6 24 96 384' MW_CL_WORK_ITERATIONS=131072 MW_CL_STORAGE_ROUNDS=3
 export EVAL_WASMD_IAVL_CACHE_SIZE=0 EVAL_WASMD_IAVL_SYNC_PRUNING=1
 export MW_HISTORY_DIAGNOSTICS=0 MW_PAIR_MODES='contract-reuse symbolic'
@@ -106,6 +106,13 @@ case "$stage" in
     ;;
   complexity)
     export MW_CONFLICTLAB_ONLY=1 MW_CL_LANES='1 24 384' MW_CL_WORK_ITERATIONS='1 32768 131072 524288 786432'
+    native "$OUT"
+    ;;
+  mix)
+    # Prespecified independent composition sensitivity; not included in all.
+    export MW_NATIVE_MIX_ONLY=1 MW_NATIVE_MIX_GRID=1 WORKERS_OVERRIDE=4,8
+    export MODES='contract-reuse symbolic no-feedback adaptive-reuse'
+    export RUN_PAIR_DIAGNOSTICS=1 DIAG_WORKERS=8 MW_PAIR_MODES='contract-reuse symbolic no-feedback'
     native "$OUT"
     ;;
   nft)

@@ -33,8 +33,12 @@ unset EVAL_WASMD_SOURCE_CORPUS EVAL_WASMD_VEGETA_DATASET_TAG
 # Generate each input once, shared byte-for-byte by all variants.
 DATASETS=()
 NATIVE_MIX_ONLY="${MW_NATIVE_MIX_ONLY:-0}"
+MIX_GRID="${MW_NATIVE_MIX_GRID:-0}"
+[[ "$MIX_GRID" =~ ^[01]$ ]] || { echo "Invalid MW_NATIVE_MIX_GRID" >&2; exit 2; }
+[[ "$MIX_GRID" != 1 || "$NATIVE_MIX_ONLY" == 1 ]] || { echo "Mix grid requires NativeMix-only mode" >&2; exit 2; }
 PROFILE_VARIANT="${MW_NATIVE_MIX_PROFILE_VARIANT:-original}"
 case "$PROFILE_VARIANT" in original|audited) ;; *) echo 'Unknown NativeMix profile variant' >&2; exit 2;; esac
+[[ "$MIX_GRID" != 1 || "$PROFILE_VARIANT" == original ]] || { echo "Mix grid requires original profiles" >&2; exit 2; }
 # Explicit study settings; defaults preserve the earlier pilot configurations.
 CONFLICTLAB_ONLY="${MW_CONFLICTLAB_ONLY:-0}"
 CL_LANES="${MW_CL_LANES:-1 4 16 64 $TX}"
@@ -74,6 +78,13 @@ fi
 if [[ "$CONFLICTLAB_ONLY" != 1 ]]; then
  DATASETS+=(native-mix)
  python3 evaluation/workloads/generate_native_apps.py native-mix --output-dir "$OUT/inputs/native-mix" --blocks "$BLOCKS" --transactions "$TX"
+ if [[ "$MIX_GRID" == 1 ]]; then
+  for mix in token-heavy defi-heavy low-nft nft-heavy; do
+   name="native-mix-$mix"; DATASETS+=("$name")
+   python3 evaluation/workloads/generate_native_apps.py native-mix --output-dir "$OUT/inputs/$name" --blocks "$BLOCKS" --transactions "$TX" --mix-variant "$mix"
+  done
+  python3 evaluation/middleware/audit_native_mix.py "$OUT"
+ fi
 fi
 [[ ${#DATASETS[@]} -gt 0 ]] || { echo 'No selected workloads' >&2; exit 2; }
 # Snapshot the complete profile set used for NativeMix, never edit the originals.
@@ -85,7 +96,7 @@ find "$OUT/inputs" -type f -print0 | sort -z | xargs -0 sha256sum > "$OUT/inputs
 printf '%s\n' "${DATASETS[@]}" > "$OUT/datasets.txt"
 printf 'blocks=%s\ntransactions=%s\nsamples=%s\nworkers=%s\nmodes=%s\ntiming_oracle=%s\nlegacy_feedback=%s\nverify_sparse_feedback=%s\n' "$BLOCKS" "$TX" "$SAMPLES" "$WORKERS" "$MODES" "$BEACON_HINDSIGHT_ORACLE" "${BEACON_LEGACY_PROFILE_FEEDBACK:-0}" "${BEACON_VERIFY_SPARSE_FEEDBACK:-0}" > "$OUT/design.txt"
 printf 'disable_indexed_predicates=%s\nverify_indexed_predicates=%s\n' "${BEACON_DISABLE_INDEXED_PREDICATES:-0}" "${BEACON_VERIFY_INDEXED_PREDICATES:-0}" >> "$OUT/design.txt"
-printf 'native_mix_only=%s\nnative_mix_profile_variant=%s\n' "$NATIVE_MIX_ONLY" "$PROFILE_VARIANT" >> "$OUT/design.txt"
+printf 'native_mix_only=%s\nnative_mix_profile_variant=%s\nnative_mix_grid=%s\n' "$NATIVE_MIX_ONLY" "$PROFILE_VARIANT" "$MIX_GRID" >> "$OUT/design.txt"
 printf 'conflictlab_only=%s\nconflictlab_lanes=%s\nconflictlab_work_iterations=%s\nconflictlab_storage_rounds=%s\n' "$CONFLICTLAB_ONLY" "$CL_LANES" "$CL_WORK" "$CL_STORAGE_ROUNDS" >> "$OUT/design.txt"
 printf 'replay_diagnostics=%s\nhistory_diagnostics=%s\npair_modes=%s\npair_samples=%s\n' "${BEACON_REPLAY_DIAGNOSTICS:-0}" "${MW_HISTORY_DIAGNOSTICS:-0}" "${MW_PAIR_MODES:-contract-reuse symbolic}" "$PAIR_SAMPLES" >> "$OUT/design.txt"
 if [[ "$PAPER_EVAL_PROFILE" == paper && "${BEACON_REPLAY_DIAGNOSTICS:-0}" == 1 ]]; then echo 'Disable replay diagnostics for publication timing.' >&2; exit 2; fi
@@ -104,7 +115,7 @@ sha256sum "$BIN" > "$OUT/binary.sha256"
 { rustc --version; (cd benchmarks/cosmos-wasmd-blockstm-s3 && GOTOOLCHAIN="${PAPER_EVAL_GO_TOOLCHAIN:-auto}" go version); } >> "$OUT/environment.txt"
 run() {
  local name="$1" mode="$2" target="$3" workers="$4" samples="$5" input="$OUT/inputs/$1" sym
- sym="$input/symbolic"; [[ "$name" != native-mix ]] || sym="$NATIVE_PROFILES"
+ sym="$input/symbolic"; [[ "$name" != native-mix && "$name" != native-mix-* ]] || sym="$NATIVE_PROFILES"
  mkdir -p "$target/bin"; cp "$BIN" "$target/bin/wasmd-scheduler-eval"
  bash evaluation/lib/run_wasmd_dataset.sh --name "$name" --execution-dir "$input" --symbolic-dir "$sym" --output "$target" --workers "$workers" --samples "$samples" --blocks "$BLOCKS" --compute-scale 0 --iter-per-ns "$ITER_PER_NS" --exact-oracle 0 --allowed-missing-source 0 --stream-plan 0
 }

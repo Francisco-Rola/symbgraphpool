@@ -140,6 +140,49 @@ def generate_miniwarehouse(args: argparse.Namespace) -> None:
     print(f"generated MiniWarehouse: {manifest['dataset']} priming={len(priming)}")
 
 
+# Prespecified composition grid; the original path remains byte-identical.
+NATIVE_MIX_COMPOSITIONS = {
+    "original": (50, 25, 25),
+    "token-heavy": (80, 10, 10),
+    "defi-heavy": (30, 10, 60),
+    "low-nft": (65, 5, 30),
+    "nft-heavy": (25, 50, 25),
+}
+
+
+def native_mix_slots(n: int, blocks: int, variant: str):
+    """Yield (family index, legacy virtual position) for each block.
+
+    Round cumulative quotas without randomizing access keys. Within each family,
+    use the prefix of its original operation stream (extended with the same
+    formulas for higher counts). In particular, AMM swaps retain the original
+    pool stride and offer direction instead of changing them with mix ordering.
+    """
+    pct = NATIVE_MIX_COMPOSITIONS[variant]
+    totals = [0, 0, 0]
+    for b in range(blocks):
+        if variant == "original":
+            yield [(0 if i % 4 < 2 else i % 4 - 1, i) for i in range(n)]
+            continue
+        counts = [n * p // 100 for p in pct]
+        for _ in range(n - sum(counts)):
+            j = max(range(3), key=lambda k: ((b + 1) * n * pct[k] - 100 * (totals[k] + counts[k]), -k))
+            counts[j] += 1
+        totals = [a + c for a, c in zip(totals, counts)]
+        # Smooth deterministic interleaving, not family-clustered transactions.
+        used = [0, 0, 0]
+        slots = []
+        for i in range(n):
+            j = max((k for k in range(3) if used[k] < counts[k]),
+                    key=lambda k: ((i + 1) * counts[k] - n * used[k], -k))
+            ordinal = used[j]
+            virtual = (4 * (ordinal // 2) + ordinal % 2 if j == 0
+                       else 4 * ordinal + j + 1)
+            slots.append((j, virtual))
+            used[j] += 1
+        yield slots
+
+
 def generate_native_mix(args: argparse.Namespace) -> None:
     out: Path = args.output_dir
     users = [f"native-s3-user-{i:04d}" for i in range(args.users)]
@@ -161,7 +204,6 @@ def generate_native_mix(args: argparse.Namespace) -> None:
         priming.append(call("astroport-pair", p, admin,
                             {"sync": {"reserve0": "1000000000000", "reserve1": "1000000000000"}}))
 
-    token_count = max(args.transactions * args.blocks, args.nft_tokens)
     nft_owner = {}
     for tid in range(1, args.nft_tokens + 1):
         owner = users[tid % len(users)]
@@ -171,17 +213,16 @@ def generate_native_mix(args: argparse.Namespace) -> None:
 
     blocks = []
     nft_cursor = 1
-    for boff in range(args.blocks):
+    for boff, slots in enumerate(native_mix_slots(args.transactions, args.blocks, args.mix_variant)):
         txs = []
-        for i in range(args.transactions):
-            mod = i % 4
-            if mod in (0, 1):  # 50% token transfers
-                sidx = (boff * args.transactions + i) % len(users)
-                ridx = (sidx + 1 + (i % max(1, len(users) - 1))) % len(users)
+        for i, (family, virtual_i) in enumerate(slots):
+            if family == 0:  # token transfers
+                sidx = (boff * args.transactions + virtual_i) % len(users)
+                ridx = (sidx + 1 + (virtual_i % max(1, len(users) - 1))) % len(users)
                 sender, recipient = users[sidx], users[ridx]
                 c = call("controlled-cw20", token_instance, sender,
                          {"transfer": {"recipient": recipient, "amount": "1"}})
-            elif mod == 2:  # 25% NFT transfers
+            elif family == 1:  # NFT transfers
                 tid = nft_cursor
                 nft_cursor += 1
                 if nft_cursor > args.nft_tokens:
@@ -191,11 +232,11 @@ def generate_native_mix(args: argparse.Namespace) -> None:
                 nft_owner[tid] = recipient
                 c = call("cw721-mintable", nft_instance, sender,
                          {"transfer_nft": {"recipient": recipient, "token_id": tid}})
-            else:  # 25% AMM swaps, intentionally partitioned by pool
-                p = pools[(boff * args.transactions + i) % len(pools)]
-                c = call("astroport-pair", p, users[i % len(users)],
-                         {"swap": {"offer_index": i & 1, "amount_in": "10", "min_out": "0",
-                                   "recipient": users[(i + 3) % len(users)]}})
+            else:  # AMM swaps, intentionally partitioned by pool
+                p = pools[(boff * args.transactions + virtual_i) % len(pools)]
+                c = call("astroport-pair", p, users[virtual_i % len(users)],
+                         {"swap": {"offer_index": virtual_i & 1, "amount_in": "10", "min_out": "0",
+                                   "recipient": users[(virtual_i + 3) % len(users)]}})
             txs.append({"tx_index": i, "tx_hash": h("native-mix", boff + 1, i),
                         "source_failed": False, "source_compute_proxy": 1, "calls": [c]})
         blocks.append({"block_number": boff + 1, "timestamp": 1_820_000_000 + boff * 6,
@@ -211,12 +252,18 @@ def generate_native_mix(args: argparse.Namespace) -> None:
         "instances": instances, "bank_seeds": [], "priming_calls": priming,
         "logical_addresses": sorted({admin, *users}), "first_timestamp": 1_820_000_000,
     }
-    write_dataset(out, manifest, blocks, {
+    pct = NATIVE_MIX_COMPOSITIONS[args.mix_variant]
+    metadata = {
         "schema_version": 1, "kind": "native-mix", "users": args.users, "pools": args.pools,
         "nft_tokens": args.nft_tokens,
-        "mix": {"cw20_transfer_pct": 50, "cw721_transfer_pct": 25, "amm_swap_pct": 25},
+        "mix": dict(zip(("cw20_transfer_pct", "cw721_transfer_pct", "amm_swap_pct"), pct)),
         "note": "native blockchain-shaped workload built from repository CosmWasm contracts",
-    })
+    }
+    if args.mix_variant != "original":
+        manifest["dataset"] += "-" + args.mix_variant
+        metadata["mix_variant"] = args.mix_variant
+        metadata["composition_policy"] = "cumulative-quota, smooth-interleave, legacy-family-streams"
+    write_dataset(out, manifest, blocks, metadata)
     print(f"generated NativeMix: {manifest['dataset']} priming={len(priming)}")
 
 
@@ -242,6 +289,7 @@ def main() -> None:
     mix.add_argument("--users", type=int, default=256)
     mix.add_argument("--pools", type=int, default=16)
     mix.add_argument("--nft-tokens", type=int, default=4096)
+    mix.add_argument("--mix-variant", choices=NATIVE_MIX_COMPOSITIONS, default="original")
     args = ap.parse_args()
     if args.kind == "miniwarehouse":
         generate_miniwarehouse(args)
