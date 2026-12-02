@@ -49,3 +49,8 @@ mw-paper-primary-initial-compact.tar.gz
 /benchmark-results/
 /BEACON_native_mix_sensitivity.patch
 /BEACON_plots.patch
+
+# Local plotting artifacts
+/.venv-plots/
+/mw-local-plots.tar.gz
+/benchmark-results/
