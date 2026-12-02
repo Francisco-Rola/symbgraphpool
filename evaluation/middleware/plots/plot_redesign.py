@@ -56,7 +56,7 @@ def load_archive(path):
     stages={}
     with tarfile.open(path) as outer:
         for member in outer:
-            match=re.search(r'-(contention|ceiling|controls|complexity|scalability|native-profile|native-resource|native-fine|granularity|divergence|recovery|compaction|verify)-compact\.tar\.gz$',member.name)
+            match=re.search(r'-(contention|ceiling|controls|complexity|scalability|native-profile|native-resource|native-fine|granularity|verify-divergence|divergence|recovery|compaction|verify)-compact\.tar\.gz$',member.name)
             if member.isfile() and match:
                 key=match.group(1)
                 if key in stages: raise ValueError(f'Duplicate stage {key}')
