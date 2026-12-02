@@ -26,7 +26,8 @@ def main() -> None:
     ap.add_argument("--lanes", type=int, default=384,
                     help="number of independent BALANCES keys per block; 1 is serial, tx count is conflict-free")
     ap.add_argument("--work-iterations", type=int, default=786_432)
-    ap.add_argument("--storage-rounds", type=int, default=0)
+    ap.add_argument("--storage-rounds", type=int, default=3)
+    ap.add_argument("--multi-resource", action="store_true", help="accuracy-only mix: credit, counter, approve across 8 keys each")
     ap.add_argument("--payload-bytes", type=int, default=512)
     ap.add_argument("--amount", type=int, default=1)
     ap.add_argument("--tag", default="conflictlab-native")
@@ -40,6 +41,8 @@ def main() -> None:
     if not SYMBOLIC.is_file():
         raise SystemExit(f"missing symbolic profile: {SYMBOLIC}")
 
+    if args.multi_resource and (args.transactions % 24 or args.lanes != 24):
+        raise SystemExit("multi-resource requires 24 lanes and transactions divisible by 24")
     out = args.output_dir
     out.mkdir(parents=True, exist_ok=True)
     sym = out / "symbolic"
@@ -51,6 +54,8 @@ def main() -> None:
     accounts = [f"native-s3-cl-account-{i:05d}" for i in range(args.lanes)]
     senders = [f"native-s3-cl-sender-{i:05d}" for i in range(args.transactions)]
     logical = ["native-s3-admin", *accounts, *senders]
+    if args.multi_resource:
+        logical += ["native-s3-cl-spender"]
 
     dataset = f"{args.tag}-lanes{args.lanes}-tx{args.transactions}"
     manifest = {
@@ -70,6 +75,7 @@ def main() -> None:
         "first_timestamp": 1_800_000_000,
         "controlled_parallelism": {
             "lanes": args.lanes,
+            "multi_resource": args.multi_resource,
             "transactions_per_block": args.transactions,
             "ideal_transaction_parallelism": min(args.lanes, args.transactions),
             "work_iterations": args.work_iterations,
@@ -85,6 +91,17 @@ def main() -> None:
             txs = []
             for i in range(args.transactions):
                 lane = i % args.lanes
+                sender = senders[i]
+                msg = {"credit": {"account": accounts[lane], "amount": str(args.amount), "work_iterations": args.work_iterations, "storage_rounds": args.storage_rounds, "payload": payload}}
+                if args.multi_resource:
+                    kind, key = i % 3, (i // 3) % 8
+                    if kind == 0:
+                        msg["credit"]["account"] = accounts[key]
+                    elif kind == 1:
+                        msg = {"increment_counter": {"shard_id": key}}
+                    else:
+                        sender = accounts[key]
+                        msg = {"approve": {"owner": sender, "spender": "native-s3-cl-spender", "amount": str(i+1)}}
                 txs.append({
                     "tx_index": i,
                     "tx_hash": tx_hash(dataset, block, i),
@@ -94,14 +111,8 @@ def main() -> None:
                         "kind": "execute",
                         "family": "conflictlab",
                         "instance_id": "conflictlab",
-                        "sender": senders[i],
-                        "msg": {"credit": {
-                            "account": accounts[lane],
-                            "amount": str(args.amount),
-                            "work_iterations": args.work_iterations,
-                            "storage_rounds": args.storage_rounds,
-                            "payload": payload,
-                        }},
+                        "sender": sender,
+                        "msg": msg,
                         "funds": [],
                     }],
                 })
@@ -119,6 +130,8 @@ def main() -> None:
         "lanes": args.lanes,
         "ideal_transaction_parallelism": min(args.lanes, args.transactions),
         "conflict_free": args.lanes == args.transactions,
+        "multi_resource": args.multi_resource,
+        "work_iterations": args.work_iterations, "storage_rounds": args.storage_rounds,
         "compute_source": "real ConflictLab deterministic_work in Wasm; evaluator synthetic compute must be zero",
     }
     (out / "workload.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")

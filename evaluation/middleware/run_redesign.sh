@@ -2,12 +2,13 @@
 # Review-driven matched campaign. Existing archives and trace data are never overwritten.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"; cd "$ROOT"
-export SAMPLES_OVERRIDE="${SAMPLES_OVERRIDE:-1}" MW_RUN_TAG="${MW_RUN_TAG:-redesign1}"
+export SAMPLES_OVERRIDE="${SAMPLES_OVERRIDE:-3}" MW_RUN_TAG="${MW_RUN_TAG:-redesign1}"
 export MW_PAIR_SAMPLES="$SAMPLES_OVERRIDE" MW_GRID_SCOPE=initial MW_FEATURE_WORKERS=4
-export MW_SCALE_FULL_MAX="${MW_SCALE_FULL_MAX:-1024}" MW_PROBE_TIMEOUT="${MW_PROBE_TIMEOUT:-180}" MW_SCALE_HOT_MAX="${MW_SCALE_HOT_MAX:-6144}"
+export MW_SCALE_FULL_MAX="${MW_SCALE_FULL_MAX:-1024}" MW_PROBE_TIMEOUT="${MW_PROBE_TIMEOUT:-300}" MW_SCALE_HOT_MAX="${MW_SCALE_HOT_MAX:-6144}"
 export MW_SKIP_NATIVE_MIX=1 MW_NATIVE_MIX_ONLY=0 MW_NATIVE_MIX_GRID=0 MW_NATIVE_MIX_PROFILE_VARIANT=original
 export MW_NATIVE_GRANULARITY=fine MW_DIAGNOSTICS_ONLY=0 MW_FULL_BASELINES=0
-export MW_HOT_GRID='0 9000' MW_CL_LANES='1 6 24 96 384' MW_CL_WORK_ITERATIONS=131072 MW_CL_STORAGE_ROUNDS=3
+export MW_HOT_GRID='0 9000' MW_CL_LANES='1 6 24 96 384' MW_CL_WORK_ITERATIONS=786432 MW_CL_STORAGE_ROUNDS=3
+export MW_ORDER_LINES=15 MW_CL_CANONICAL_NAME=1 MW_CL_MULTI_RESOURCE=0 MW_NATIVE_DIVERGENCE=0
 export BEACON_CANDIDATE_PAIR_DIAGNOSTICS=0 BEACON_VERIFY_INDEXED_PREDICATES=0 BEACON_DISABLE_INDEXED_PREDICATES=0
 export BEACON_VERIFY_SPARSE_FEEDBACK=0 BEACON_LEGACY_PROFILE_FEEDBACK=0 BEACON_HINDSIGHT_ORACLE=0
 export BEACON_REPLAY_DIAGNOSTICS=0 BEACON_HISTORY_DIAGNOSTICS=0 BEACON_SCHEDULE_PAIR_DIAGNOSTICS=0
@@ -25,7 +26,7 @@ for variable in $(compgen -v | grep '^VEGETA_S3_RUST_ACG_' || true); do
 done
 [[ "$SAMPLES_OVERRIDE" =~ ^[1-5]$ && "$MW_RUN_TAG" =~ ^[A-Za-z0-9_-]+$ ]] || exit 2
 PREP="${PREPARE_ONLY:-0}"
-stages=(verify verify-large contention ceiling controls complexity scalability native-profile native-resource native-fine granularity divergence recovery compaction)
+stages=(verify verify-divergence verify-large contention ceiling controls complexity scalability native-profile native-resource native-fine granularity divergence recovery compaction)
 # Ceiling respects physical cores; the Xeon uses all six requested worker counts.
 cores=$(lscpu -p=CORE,SOCKET | awk -F, '!/^#/ {print $1 "," $2}' | sort -u | wc -l)
 ceiling="${MW_CEILING_WORKERS:-$(python3 - "$cores" <<'PY'
@@ -67,7 +68,7 @@ case "${1:-all}" in
  native-profile|native-resource|native-fine)
   export MW_NATIVE_GRANULARITY="${1#native-}" MW_DIAGNOSTICS_ONLY=1 BEACON_CANDIDATE_PAIR_DIAGNOSTICS=1
   export RUN_PAIR_DIAGNOSTICS=1 MW_PAIR_MODES=no-feedback MW_HISTORY_DIAGNOSTICS=0
-  export MW_CL_LANES='1 24 384'
+  export MW_CL_LANES='1 24 384' MW_CL_MULTI_RESOURCE=1
   native "$1"
   ;;
  verify-large|scalability)
@@ -92,7 +93,15 @@ print("Large indexed differential check exercised the former size-triggered fall
 PYVERIFY
   fi
   ;;
- verify|controls|complexity|granularity|divergence|recovery|compaction)
+ verify-divergence|divergence)
+  export MW_NATIVE_DIVERGENCE=1 MW_CL_LANES=24 MW_HOT_GRID=0 MODES='contract-reuse symbolic'
+  if [[ "$1" == verify-divergence ]]; then export BLOCKS_OVERRIDE=1 SAMPLES_OVERRIDE=1; fi
+  native "$1"
+  if [[ "$PREP" != 1 ]]; then
+   python3 evaluation/middleware/check_native_divergence.py "$OUT/records-compact.jsonl" --samples "$SAMPLES_OVERRIDE" --blocks "$BLOCKS_OVERRIDE"
+  fi
+  ;;
+ verify|controls|complexity|granularity|recovery|compaction)
   bash evaluation/middleware/run_remaining.sh "$1"
   ;;
  *) echo "Usage: $0 [all|pack|${stages[*]}]" >&2; exit 2;;

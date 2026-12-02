@@ -62,25 +62,26 @@ type rustReplayCause struct {
 // Scheduler levels are diagnostics only: a successor becomes runnable as soon
 // as all of its explicit predecessors complete.
 type RustSymbGraphRunner struct {
-	workers            int
-	block              ExecutionBlock
-	bridge             *RustSymbGraphBridge
-	estimatedCosts     []uint32
-	serialServiceNanos uint64
-	options            RustSymbGraphRunnerOptions
-	fixedPlan          *rustPlanResponse
-	fixedPlanNanos     uint64
-	feedbackEnabled    bool
-	deferFeedback      bool
-	pendingFeedback    func(*RustSymbGraphDiagnostics) error
-	requireZeroReplay  bool
-	variantOverride    string
-	plannerMode        string
-	snapshotDiscovery  bool
-	last               policyRunStats
-	lastPlan           rustPlanResponse
-	lastFeedback       rustFeedbackResponse
-	lastDiagnostics    RustSymbGraphDiagnostics
+	workers              int
+	block                ExecutionBlock
+	bridge               *RustSymbGraphBridge
+	estimatedCosts       []uint32
+	serialServiceNanos   uint64
+	options              RustSymbGraphRunnerOptions
+	fixedPlan            *rustPlanResponse
+	fixedPlanNanos       uint64
+	feedbackEnabled      bool
+	deferFeedback        bool
+	pendingFeedback      func(*RustSymbGraphDiagnostics) error
+	divergenceDiagnostic func([]rustReadyReceipt, uint64, uint64) error
+	requireZeroReplay    bool
+	variantOverride      string
+	plannerMode          string
+	snapshotDiscovery    bool
+	last                 policyRunStats
+	lastPlan             rustPlanResponse
+	lastFeedback         rustFeedbackResponse
+	lastDiagnostics      RustSymbGraphDiagnostics
 }
 
 func NewRustSymbGraphRunner(workers int, block ExecutionBlock, bridge *RustSymbGraphBridge, estimatedCosts []uint32) *RustSymbGraphRunner {
@@ -746,6 +747,11 @@ func (r *RustSymbGraphRunner) Run(ctx context.Context, ms storetypes.MultiStore,
 		return nil, err
 	}
 	diag.PreexecutionNanos = uint64(preexecutionElapsed.Nanoseconds())
+	if r.divergenceDiagnostic != nil {
+		if err := r.divergenceDiagnostic(receipts, diag.PlanNanos, diag.PreexecutionNanos); err != nil {
+			return nil, err
+		}
+	}
 
 	// Worker execution has joined. Reconciliation reads these transaction-local
 	// trackers but never mutates them; retain only metadata, not speculative stores.

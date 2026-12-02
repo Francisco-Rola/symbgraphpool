@@ -50,7 +50,12 @@ for flag in "$SKIP_MIX" "$FULL_BASELINES" "$DIAG_ONLY"; do [[ "$flag" =~ ^[01]$ 
 case "$GRANULARITY" in fine|resource|profile) ;; *) exit 2;; esac
 for hot in $HOT_GRID; do [[ "$hot" =~ ^[0-9]+$ && "$hot" -le 10000 ]] || exit 2; done
 CL_LANES="${MW_CL_LANES:-1 4 16 64 $TX}"
-CL_WORK="${MW_CL_WORK_ITERATIONS:-131072}"
+CL_WORK="${MW_CL_WORK_ITERATIONS:-786432}"
+MW_ORDER_LINES="${MW_ORDER_LINES:-15}"
+MULTI_RESOURCE="${MW_CL_MULTI_RESOURCE:-0}"
+NATIVE_DIVERGENCE="${MW_NATIVE_DIVERGENCE:-0}"
+if [[ "$MULTI_RESOURCE" == 1 && "$DIAG_ONLY" != 1 ]]; then echo "Multi-resource is accuracy-only" >&2; exit 2; fi
+if [[ "$NATIVE_DIVERGENCE" == 1 && ( "$MULTI_RESOURCE" != 0 || "$DIAG_ONLY" != 0 ) ]]; then echo "Invalid divergence configuration" >&2; exit 2; fi
 CL_STORAGE_ROUNDS="${MW_CL_STORAGE_ROUNDS:-3}"
 [[ "$CL_STORAGE_ROUNDS" =~ ^[0-9]+$ ]] || { echo "Invalid storage rounds" >&2; exit 2; }
 [[ "$CONFLICTLAB_ONLY" =~ ^[01]$ && "$NATIVE_MIX_ONLY" =~ ^[01]$ ]] || { echo 'Workload selectors must be 0 or 1' >&2; exit 2; }
@@ -69,17 +74,21 @@ for lanes in $(printf '%s\n' "${cl_lanes[@]}" | awk -v n="$TX" '$1<=n&&!seen[$1]
  for work in $(printf '%s\n' "${cl_work[@]}" | awk '!seen[$1]++'); do
   tag="conflictlab-lanes-$lanes"
   name="$tag"
-  if [[ ${#cl_work[@]} -gt 1 || "$work" != 131072 ]]; then name="$tag-work-$work"; fi
+  if [[ ${#cl_work[@]} -gt 1 || ( "$work" != 131072 && "${MW_CL_CANONICAL_NAME:-1}" != 1 ) ]]; then name="$tag-work-$work"; fi
   DATASETS+=("$name")
   # Keep the generator tag constant across compute intensities so tx hashes,
   # accounts, senders, storage operations and profiles do not change.
   python3 evaluation/workloads/generate_conflictlab.py --output-dir "$OUT/inputs/$name" --blocks "$BLOCKS" --transactions "$TX" --lanes "$lanes" --work-iterations "$work" --storage-rounds "$CL_STORAGE_ROUNDS" --tag "$tag"
  done
 done
+if [[ "$MULTI_RESOURCE" == 1 ]]; then
+ name=conflictlab-multi-resource; DATASETS+=("$name")
+ python3 evaluation/workloads/generate_conflictlab.py --output-dir "$OUT/inputs/$name" --blocks "$BLOCKS" --transactions "$TX" --lanes 24 --work-iterations 786432 --storage-rounds 3 --tag "$name" --multi-resource
+fi
 if [[ "$CONFLICTLAB_ONLY" != 1 ]]; then
 for hot in $HOT_GRID; do
  name="miniwarehouse-hot-$hot"; DATASETS+=("$name")
- python3 evaluation/workloads/generate_native_apps.py miniwarehouse --output-dir "$OUT/inputs/$name" --blocks "$BLOCKS" --transactions "$TX" --hot-warehouse-bps "$hot"
+ python3 evaluation/workloads/generate_native_apps.py miniwarehouse --output-dir "$OUT/inputs/$name" --blocks "$BLOCKS" --transactions "$TX" --hot-warehouse-bps "$hot" --order-lines "$MW_ORDER_LINES"
 done
 fi
 fi
@@ -99,6 +108,9 @@ fi
 NATIVE_PROFILES="$OUT/native-profiles"
 python3 evaluation/middleware/stage_nft_profile_audit.py "$ROOT/benchmarks/symbolic/native-s3" "$NATIVE_PROFILES" "$PROFILE_VARIANT"
 (cd "$NATIVE_PROFILES" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$OUT/profiles.sha256"
+if [[ "$NATIVE_DIVERGENCE" == 1 ]]; then
+ python3 evaluation/middleware/prepare_native_divergence.py "$OUT/inputs"
+fi
 python3 evaluation/middleware/check_native_inputs.py "$OUT/inputs"
 if [[ "$GRANULARITY" != fine ]]; then
  [[ "$SKIP_MIX" == 1 && "$DIAG_ONLY" == 1 ]] || { echo 'Coarsening requires native diagnostic-only campaign without NativeMix'; exit 2; }
@@ -113,6 +125,7 @@ printf 'conflictlab_only=%s\nconflictlab_lanes=%s\nconflictlab_work_iterations=%
 printf 'replay_diagnostics=%s\nhistory_diagnostics=%s\npair_modes=%s\npair_samples=%s\n' "${BEACON_REPLAY_DIAGNOSTICS:-0}" "${MW_HISTORY_DIAGNOSTICS:-0}" "${MW_PAIR_MODES:-contract-reuse symbolic}" "$PAIR_SAMPLES" >> "$OUT/design.txt"
 if [[ "$PAPER_EVAL_PROFILE" == paper && "${BEACON_REPLAY_DIAGNOSTICS:-0}" == 1 ]]; then echo 'Disable replay diagnostics for publication timing.' >&2; exit 2; fi
 if [[ "$PAPER_EVAL_PROFILE" == paper && "${BEACON_VERIFY_INDEXED_PREDICATES:-0}" == 1 ]]; then echo 'Disable indexed differential checks for paper timing.' >&2; exit 2; fi
+printf 'order_lines=%s\nmulti_resource=%s\nnative_divergence=%s\n' "$MW_ORDER_LINES" "$MULTI_RESOURCE" "$NATIVE_DIVERGENCE" >> "$OUT/design.txt"
 printf 'feedback_after_commit=%s\n' "${BEACON_FEEDBACK_AFTER_COMMIT:-0}" >> "$OUT/design.txt"
 printf 'full_baselines=%s\nwarehouse_hotness=%s\nskip_native_mix=%s\ngranularity=%s\ndiagnostics_only=%s\n' "$FULL_BASELINES" "$HOT_GRID" "$SKIP_MIX" "$GRANULARITY" "$DIAG_ONLY" >> "$OUT/design.txt"
 if [[ "${PREPARE_ONLY:-0}" == 1 ]]; then echo "Prepared inputs: $OUT"; exit 0; fi

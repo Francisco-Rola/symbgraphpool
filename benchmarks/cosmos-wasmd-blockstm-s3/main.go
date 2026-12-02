@@ -121,9 +121,10 @@ type ExecutionTx struct {
 	Calls        []CallSpec `json:"calls"`
 }
 type ExecutionBlock struct {
-	BlockNumber  uint64        `json:"block_number"`
-	Timestamp    uint64        `json:"timestamp"`
-	Transactions []ExecutionTx `json:"transactions"`
+	BlockNumber             uint64        `json:"block_number"`
+	Timestamp               uint64        `json:"timestamp"`
+	Transactions            []ExecutionTx `json:"transactions"`
+	ReplacementTransactions []ExecutionTx `json:"replacement_transactions,omitempty"`
 }
 type WeightRow struct {
 	BlockNumber          uint64  `json:"block_number"`
@@ -150,6 +151,7 @@ type Calibration struct {
 }
 
 type Record struct {
+	NativeDivergenceJSON                 string  `json:"native_divergence_json,omitempty"`
 	CandidatePairsMeasured               bool    `json:"candidate_pairs_measured,omitempty"`
 	CandidateTP                          uint64  `json:"candidate_tp,omitempty"`
 	CandidateFP                          uint64  `json:"candidate_fp,omitempty"`
@@ -873,7 +875,7 @@ func collectLogical(m Manifest, blocks []ExecutionBlock) []string {
 	}
 	calls := append([]CallSpec(nil), m.PrimingCalls...)
 	for _, b := range blocks {
-		for _, tx := range b.Transactions {
+		for _, tx := range append(append([]ExecutionTx(nil), b.Transactions...), b.ReplacementTransactions...) {
 			calls = append(calls, tx.Calls...)
 		}
 	}
@@ -1226,7 +1228,7 @@ func (b *benchApp) executeCall(ctx sdk.Context, c CallSpec, repl map[string]stri
 func (b *benchApp) prepareWorkloadCalls(blocks []ExecutionBlock) error {
 	prepared := make(map[preparedCallKey]preparedCall)
 	for _, block := range blocks {
-		for _, tx := range block.Transactions {
+		for _, tx := range append(append([]ExecutionTx(nil), block.Transactions...), block.ReplacementTransactions...) {
 			for callIndex, c := range tx.Calls {
 				key := preparedCallKey{blockNumber: block.BlockNumber, txIndex: tx.TxIndex, callIndex: callIndex}
 				pc := preparedCall{kind: c.Kind}
@@ -2232,6 +2234,7 @@ func main() {
 			var cumulativeVegetaLongestChainSum uint64
 			var cumulativeVegetaTransactions uint64
 
+			var priorDivergenceFeedback uint64
 			processBlock := func(blockOffset int, block ExecutionBlock) {
 				header := tmproto.Header{ChainID: chainID, Height: int64(blockOffset + 2), Time: time.Unix(int64(block.Timestamp), 0)}
 
@@ -2531,6 +2534,21 @@ func main() {
 						symbRunner.variantOverride = selectedMode + "+" + rustRunnerOptions.Variant()
 					}
 					symbRunner.deferFeedback = symbRunner.feedbackEnabled && os.Getenv("BEACON_FEEDBACK_AFTER_COMMIT") == "1"
+					var divergenceJSON string
+					if len(block.ReplacementTransactions) > 0 && selectedMode == "symbolic" {
+						if !symbRunner.deferFeedback || *scale != 0 {
+							panic("native divergence requires deferred feedback and native compute")
+						}
+						symbRunner.divergenceDiagnostic = func(receipts []rustReadyReceipt, plan, pre uint64) error {
+							rows, err := middlewareNativeDivergence(symb, symbBlockCtx, block, cal, receipts, plan, pre, priorDivergenceFeedback)
+							if err != nil {
+								return err
+							}
+							data, err := json.Marshal(rows)
+							divergenceJSON = string(data)
+							return err
+						}
+					}
 					_, e = symbRunner.Run(context.Background(), symbBlockCtx.MultiStore(), txBytes(block), func(_ []byte, _ sdk.Tx, ms storetypes.MultiStore, idx int, _ map[string]any) *abci.ExecTxResult {
 						ctx := symbBlockCtx.WithMultiStore(ms).WithEventManager(sdk.NewEventManager()).WithGasMeter(storetypes.NewInfiniteGasMeter())
 						tx := block.Transactions[idx]
@@ -2564,12 +2582,14 @@ func main() {
 							panic(e)
 						}
 						symbWall += time.Duration(afterCommitNanos) // preserve full elapsed accounting, excluding common commit
+						priorDivergenceFeedback = afterCommitNanos
 					}
 					symbStats := symbRunner.LastStats()
 					symbDiag := symbRunner.LastDiagnostics()
 					symbPlan := symbRunner.LastPlan()
 					symbRec := Record{
-						SchemaVersion: 1, Dataset: *datasetLabel, Sample: sample, BlockNumber: block.BlockNumber,
+						NativeDivergenceJSON: divergenceJSON,
+						SchemaVersion:        1, Dataset: *datasetLabel, Sample: sample, BlockNumber: block.BlockNumber,
 						Strategy: "cosmos-wasmd-symbgraph-rust", Workers: *workers, MiddlewarePlanner: *rustPlannerMode, MiddlewareSelectedPlanner: selectedMode, MiddlewareSelectionReason: selectionReason, MiddlewareReplaySummary: symbDiag.MiddlewareReplaySummary, MiddlewareSelectionNanos: selectionNanos, SerialCommitVersion: symb.app.LastCommitID().Version, SerialCommitHash: hex.EncodeToString(symb.app.LastCommitID().Hash), MatchedSerialNanos: serialNanos, HistoricalSerialNanos: serialNanos,
 						StrategyTotalNanos: uint64(symbWall.Nanoseconds()), PreConsensusNanos: symbStats.PreConsensusNanos + selectionNanos, PostConsensusNanos: symbStats.PostConsensusNanos, Transactions: len(block.Transactions), ExecutionAttempts: symbStats.Attempts,
 						Reexecutions: symbStats.Reexecutions, SerialEquivalent: symbEq, SerialReferenceScope: "historical-block-order", ComputeMetric: cal.Metric, ComputeScale: *scale,

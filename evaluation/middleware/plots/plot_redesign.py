@@ -2,6 +2,7 @@
 """Plot the review-driven campaign. No archived trace data are mixed with native runs."""
 import argparse
 import io
+import json
 import re
 import tarfile
 from pathlib import Path
@@ -283,14 +284,19 @@ class Plots:
                 tp,fp,fn=group[['candidate_tp','candidate_fp','candidate_fn']].sum();rows.append(dict(dataset=dataset,level=level,tp=tp,fp=fp,fn=fn,precision=100*tp/(tp+fp) if tp+fp else np.nan,recall=100*tp/(tp+fn) if tp+fn else np.nan))
         d=pd.DataFrame(rows);d.to_csv(self.out/'native-granularity.csv',index=False)
         # Per-workload candidate precision; empty actual conflict sets are not counted as perfect.
-        levels=['profile','resource','fine'];ds=[CL[-1],CL[2],MW[0],MW[-2]]
+        if 'records-compact.jsonl' in self.stages['divergence'].getnames() and 'conflictlab-multi-resource' not in set(d.dataset):
+            raise ValueError('Missing multi-resource accuracy experiment')
+        levels=['profile','resource','fine'];ds=['conflictlab-multi-resource',MW[0],MW[-2]] if 'conflictlab-multi-resource' in set(d.dataset) else [CL[-1],CL[2],MW[0],MW[-2]]
+        labels=['CL-multi','MW-U','MW-H'] if len(ds)==3 else ['CL-1','CL-24','MW-U','MW-H']
         a=d.pivot(index='dataset',columns='level',values='precision').reindex(index=ds,columns=levels)
         if a.isna().any().any():raise ValueError('Undefined precision in selected nonempty workloads')
         fig,ax=plt.subplots(figsize=(3.32,1.95),layout='constrained');x=np.arange(len(ds))
         for j,(level,col,label) in enumerate(zip(levels,['#999999','#E69F00','#0072B2'],['Entrypoint','Storage object','Key'])):
             ax.bar(x+(j-1)*.25,a[level],.23,color=col,label=label)
-        ax.set(xticks=x,xticklabels=['CL-1','CL-24','MW-U','MW-H'],ylabel='Candidate precision (%)',ylim=(0,105),yticks=[0,25,50,75,100]);ax.legend(frameon=False,loc='lower center',bbox_to_anchor=(.5,1),ncol=3,fontsize=7,handlelength=1.1,columnspacing=.8);ax.grid(axis='y',alpha=.2);self.save(fig,'granularity')
+        ax.set(xticks=x,xticklabels=labels,ylabel='Candidate precision (%)',ylim=(0,105),yticks=[0,25,50,75,100]);ax.legend(frameon=False,loc='lower center',bbox_to_anchor=(.5,1),ncol=3,fontsize=7,handlelength=1.1,columnspacing=.8);ax.grid(axis='y',alpha=.2);self.save(fig,'granularity')
     def divergence(self):
+        if 'records-compact.jsonl' in self.stages['divergence'].getnames():
+            return self.native_divergence()
         f=self.flat('divergence');assert f['correctness.serial_equivalent'].astype(str).str.lower().isin(['true','1']).all()
         if 'param.divergence_measured_only' not in f or not f['param.divergence_measured_only'].astype(str).str.lower().eq('true').all():raise ValueError('Not a common-history experiment')
         if not f['param.consensus_cutoff_ms'].isin([25,50,100,250,300,500]).all():raise ValueError('Unexpected cutoff')
@@ -308,6 +314,33 @@ class Plots:
             ax.set_title(title,loc='left',fontsize=8)
         axs[1].set(xticks=x,xticklabels=labels);axs[1].tick_params(axis='x',labelsize=6.9,length=0);axs[0].legend(frameon=False,loc='lower center',bbox_to_anchor=(.5,1.15),ncol=2,fontsize=7.2)
         self.save(fig,'divergence-reuse-performance')
+    def native_divergence(self):
+        raw=self.mode_rows(self.raw('divergence')); raw=raw[raw['mode']=='symbolic']
+        workloads=[CL[2],MW[0]];cases=[('same',0),('reverse',5),('reverse',10),('reverse',20),('replace',5),('replace',10),('replace',20)]
+        if set(raw.dataset)!=set(workloads) or len(raw)!=2*self.samples*20:raise ValueError('Incomplete native divergence design')
+        rows=[]
+        for (ds,sample),q in raw.groupby(['dataset','sample']):
+            if set(q.block_number)!=set(range(1,21)) or len(q)!=20 or not q.workers.eq(4).all():raise ValueError('Unexpected divergence block design')
+            for r in q.itertuples():
+                alt=json.loads(r.native_divergence_json)
+                if {(a['change'],a['percent']) for a in alt}!=set(cases) or len(alt)!=len(cases):raise ValueError('Incomplete divergence alternatives')
+                if len({(a['ready'],a['planning_nanos'],a['preparation_nanos'],a['prior_feedback_nanos']) for a in alt})!=1:raise ValueError('Alternatives used different speculative input')
+                for a in alt:
+                    if not a['serial_equivalent'] or a['cutoff_ms']!=300 or a['transactions']!=384 or a['reused']+a['invalidated']+a['unready']+a['missing']!=384 or a['wasted_ready']!=a['ready']-a['reused']:raise ValueError('Invalid native divergence record')
+                    rows.append(dict(dataset=ds,sample=sample,block_number=r.block_number,**a))
+        f=pd.DataFrame(rows);f.to_csv(self.out/'divergence-per-block.csv',index=False)
+        q=f.groupby(['dataset','sample','change','percent'],as_index=False)[['transactions','ready','reused','invalidated','unready','missing','wasted_ready','reconciliation_nanos']].sum()
+        q['reuse_pct']=100*q.reused/q.transactions;q['ready_pct']=100*q.ready/q.transactions;q['tail_ms']=q.reconciliation_nanos/20/1e6
+        q.to_csv(self.out/'divergence-per-sample.csv',index=False)
+        fig,axs=plt.subplots(2,1,figsize=(3.32,3.0),sharex=True,layout='constrained');x=np.arange(len(cases));labels=['Same','Rev.\n5%','Rev.\n10%','Rev.\n20%','Repl.\n5%','Repl.\n10%','Repl.\n20%']
+        for ax,metric,title in zip(axs,['reuse_pct','tail_ms'],['(a) Reused results','(b) Residual execution']):
+            for j,(ds,label,col) in enumerate(zip(workloads,['CL-24','MW-U'],['#0072B2','#999999'])):
+                a=q[q.dataset==ds].pivot(index=['change','percent'],columns='sample',values=metric).reindex(cases)
+                med,e=self.stats(a.values);ax.bar(x+(j-.5)*.34,med,.30,color=col,label=label,yerr=e if self.samples>1 else None,error_kw={'elinewidth':.65,'capsize':2,'ecolor':'#333333'})
+            ax.set(ylabel='Reuse (%)' if metric=='reuse_pct' else 'Post-order (ms/block)',ylim=(0,105) if metric=='reuse_pct' else (0,None));ax.grid(axis='y',alpha=.2);ax.set_title(title,loc='left',fontsize=8)
+        axs[1].set(xticks=x,xticklabels=labels);axs[1].tick_params(axis='x',labelsize=7,length=0);axs[0].legend(frameon=False,loc='lower center',bbox_to_anchor=(.5,1.15),ncol=2,fontsize=7.2)
+        self.save(fig,'divergence-reuse-performance')
+
     def supporting(self):
         c=self.csv('controls','timing-samples.csv');rows=[]
         for ds in CL+ [MW[0],MW[-2]]:
@@ -340,5 +373,13 @@ def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('archive',type=Path);p.add_argument('--out',type=Path,required=True);p.add_argument('--samples',type=int,default=5);p.add_argument('--warehouse-window-ms',type=int,choices=[250,300,500],default=300);a=p.parse_args();configure()
     stages=load_archive(a.archive);needed={'contention','ceiling','controls','complexity','scalability','native-profile','native-resource','native-fine','granularity','divergence','recovery','compaction','verify'}
     if needed-stages.keys():raise ValueError(f'Missing stages: {sorted(needed-stages.keys())}')
+    if 'records-compact.jsonl' in stages['divergence'].getnames():
+        for stage in ['contention','ceiling','controls','complexity','native-profile','native-resource','native-fine','divergence']:
+            meta=dict(line.split('=',1) for line in stages[stage].extractfile('design.txt').read().decode().splitlines() if '=' in line)
+            expected_work='1 32768 131072 524288 786432' if stage=='complexity' else '786432'
+            if meta.get('conflictlab_work_iterations')!=expected_work or meta.get('conflictlab_storage_rounds')!='3' or meta.get('order_lines')!='15' or meta.get('feedback_after_commit')!='1' or meta.get('samples')!=str(a.samples) or meta.get('pair_samples')!=str(a.samples):
+                raise ValueError(f'Inconsistent final workload or sample settings: {stage}')
+        design=json.load(stages['scalability'].extractfile('design.json'))
+        if design.get('cl_work_iterations')!=786432 or design.get('warehouse_order_lines')!=15 or design.get('samples')!=a.samples:raise ValueError('Inconsistent planning workload')
     p=Plots(stages,a.out,a.samples);p.contention(a.warehouse_window_ms);p.ceiling();p.complexity();p.scalability();p.granularity();p.divergence();p.supporting();print(f'Plots and data in {a.out}; trace figures intentionally untouched')
 if __name__=='__main__':main()

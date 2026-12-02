@@ -39,14 +39,14 @@ def generate(out, config):
     if workload.startswith('cl-'):
         cmd = [sys.executable, 'evaluation/workloads/generate_conflictlab.py',
                '--output-dir', str(path), '--blocks', '1', '--transactions', str(n),
-               '--lanes', str(config['lanes']), '--work-iterations', '131072',
+               '--lanes', str(config['lanes']), '--work-iterations', '786432',
                '--storage-rounds', '3', '--tag', f'scale-{workload}-{n}']
     else:
         mode = 'native-mix' if workload == 'native-mix' else 'miniwarehouse'
         cmd = [sys.executable, 'evaluation/workloads/generate_native_apps.py', mode,
                '--output-dir', str(path), '--blocks', '1', '--transactions', str(n)]
         if mode == 'miniwarehouse':
-            cmd += ['--hot-warehouse-bps', str(config['hot_bps'])]
+            cmd += ['--hot-warehouse-bps', str(config['hot_bps']), '--order-lines', '15']
     subprocess.run(cmd, cwd=ROOT, check=True)
     return path
 
@@ -117,7 +117,7 @@ def main():
     grid = [c for c in configs(a.sizes,a.hot_max) if not a.workloads or c['workload'] in a.workloads]
     if not grid: p.error('empty planning grid')
     (out / 'design.json').write_text(json.dumps(dict(samples=a.samples, sizes=a.sizes, full_max=a.full_max,
-        timeout_seconds=a.timeout, equal_cost_hints=1, feedback_learning=False, hot_max=a.hot_max, allow_dense_resource_limits=a.allow_dense_resource_limits, configs=grid), indent=2)+'\n')
+        timeout_seconds=a.timeout, cl_work_iterations=786432, warehouse_order_lines=15, equal_cost_hints=1, feedback_learning=False, hot_max=a.hot_max, allow_dense_resource_limits=a.allow_dense_resource_limits, configs=grid), indent=2)+'\n')
     inputs = [(c, generate(out,c)) for c in grid]
     with (out / 'inputs.sha256').open('w') as f:
         for path in sorted((out/'inputs').rglob('*')):

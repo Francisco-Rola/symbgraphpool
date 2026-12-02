@@ -63,3 +63,10 @@ mw-paper-primary-initial-compact.tar.gz
 /.venv-plots/
 /BEACON_tail_and_plot_revision.patch
 /BEACON_between_block_feedback.patch
+
+# Final publication artifacts
+/BEACON_final_workloads_divergence.patch
+/mw-*-compact.tar.gz
+/mw-*-upload.tar.gz
+/benchmark-results/
+/.venv-plots/

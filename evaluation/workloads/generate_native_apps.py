@@ -48,6 +48,8 @@ def choose_warehouse(rng: random.Random, count: int, hot_bps: int) -> int:
 
 
 def generate_miniwarehouse(args: argparse.Namespace) -> None:
+    if not 1 <= args.order_lines <= args.items:
+        raise SystemExit("order-lines must be in 1..items")
     out: Path = args.output_dir
     sym = out / "symbolic"
     sym.mkdir(parents=True, exist_ok=True)
@@ -132,7 +134,7 @@ def generate_miniwarehouse(args: argparse.Namespace) -> None:
     write_dataset(out, manifest, blocks, {
         "schema_version": 1, "kind": "miniwarehouse", "warehouses": wh,
         "districts_per_warehouse": districts, "customers_per_district": customers,
-        "items_per_warehouse": items, "hot_warehouse_probability_bps": args.hot_warehouse_bps,
+        "items_per_warehouse": items, "order_lines": args.order_lines, "hot_warehouse_probability_bps": args.hot_warehouse_bps,
         "remote_stock_probability_bps": args.remote_stock_bps,
         "mix": {"new_order_pct": 50, "payment_pct": 40, "restock_pct": 10},
         "note": "TPC-C-inspired application; not TPC-C compliant",
@@ -278,7 +280,7 @@ def main() -> None:
     mw.add_argument("--districts", type=int, default=4)
     mw.add_argument("--customers", type=int, default=32)
     mw.add_argument("--items", type=int, default=128)
-    mw.add_argument("--order-lines", type=int, default=5)
+    mw.add_argument("--order-lines", type=int, default=15)
     mw.add_argument("--hot-warehouse-bps", type=int, default=0)
     mw.add_argument("--remote-stock-bps", type=int, default=1000)
     mw.add_argument("--seed", type=int, default=20260905)
