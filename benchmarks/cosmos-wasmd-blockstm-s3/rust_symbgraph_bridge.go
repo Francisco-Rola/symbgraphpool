@@ -78,13 +78,17 @@ type rustPlanDependencyReasons struct {
 }
 
 type rustPlanningTimings struct {
-	RustDecodeNanos        uint64 `json:"rust_decode_nanos"`
-	ResolveComponentsNanos uint64 `json:"resolve_components_nanos"`
-	CandidateGraphNanos    uint64 `json:"candidate_graph_nanos"`
-	SchedulerNanos         uint64 `json:"scheduler_nanos"`
-	ProjectionNanos        uint64 `json:"projection_nanos"`
-	FeedbackPairsNanos     uint64 `json:"feedback_pairs_nanos"`
-	FinalizeNanos          uint64 `json:"finalize_nanos"`
+	IndexedRelationships      uint64 `json:"indexed_relationships"`
+	IndexedLargeRelationships uint64 `json:"indexed_large_relationships"`
+	ScalarSmallOrInvalid      uint64 `json:"scalar_small_or_invalid"`
+	ScalarHistoryOrDisabled   uint64 `json:"scalar_history_or_disabled"`
+	RustDecodeNanos           uint64 `json:"rust_decode_nanos"`
+	ResolveComponentsNanos    uint64 `json:"resolve_components_nanos"`
+	CandidateGraphNanos       uint64 `json:"candidate_graph_nanos"`
+	SchedulerNanos            uint64 `json:"scheduler_nanos"`
+	ProjectionNanos           uint64 `json:"projection_nanos"`
+	FeedbackPairsNanos        uint64 `json:"feedback_pairs_nanos"`
+	FinalizeNanos             uint64 `json:"finalize_nanos"`
 }
 
 type rustCandidateDecisionCounts struct {

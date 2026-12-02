@@ -102,6 +102,7 @@ def main():
     p.add_argument('--binary', type=Path)
     p.add_argument('--samples', type=int, default=1)
     p.add_argument('--sizes', nargs='+', type=int, default=[32,128,384,512,1024,2048,4096,6144])
+    p.add_argument('--workloads', nargs='+', choices=['cl-serial','cl-24','cl-independent','mw-uniform','mw-hot','native-mix'])
     p.add_argument('--full-max', type=int, default=1024)
     p.add_argument('--timeout', type=int, default=180)
     p.add_argument('--prepare-only', action='store_true')
@@ -110,7 +111,8 @@ def main():
         p.error('positive, distinct sizes and positive samples/timeout required')
     out = a.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    grid = list(configs(a.sizes))
+    grid = [c for c in configs(a.sizes) if not a.workloads or c['workload'] in a.workloads]
+    if not grid: p.error('empty planning grid')
     (out / 'design.json').write_text(json.dumps(dict(samples=a.samples, sizes=a.sizes, full_max=a.full_max,
         timeout_seconds=a.timeout, equal_cost_hints=1, feedback_learning=False, hot_max=1024, configs=grid), indent=2)+'\n')
     inputs = [(c, generate(out,c)) for c in grid]

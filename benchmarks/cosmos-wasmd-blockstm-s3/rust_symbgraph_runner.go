@@ -676,7 +676,7 @@ func (r *RustSymbGraphRunner) Run(ctx context.Context, ms storetypes.MultiStore,
 		}
 		planningStarted := time.Now()
 		var err error
-		plan, err = r.bridge.planWithFeedbackPairs(r.block, r.estimatedCosts, r.feedbackEnabled && r.options.Feedback == rustFeedbackProfile)
+		plan, err = r.bridge.planWithFeedbackPairs(r.block, r.estimatedCosts, (r.feedbackEnabled && r.options.Feedback == rustFeedbackProfile) || os.Getenv("BEACON_CANDIDATE_PAIR_DIAGNOSTICS") == "1")
 		if err != nil {
 			return nil, err
 		}
@@ -770,6 +770,27 @@ func (r *RustSymbGraphRunner) Run(ctx context.Context, ms storetypes.MultiStore,
 	if os.Getenv("BEACON_SCHEDULE_PAIR_DIAGNOSTICS") == "1" {
 		diag.SchedulePairsMeasured = true
 		diag.ScheduleTP, diag.ScheduleFP, diag.ScheduleFN = rustSchedulePairCounts(plan, finalTrackers)
+		if os.Getenv("BEACON_CANDIDATE_PAIR_DIAGNOSTICS") == "1" && r.plannerMode == "no-feedback" {
+			mask, ok := rustStaticFeedbackMask(len(finalTrackers), plan.StaticCandidatePairRuns, plan.StaticCandidateGroups)
+			if !ok {
+				return nil, fmt.Errorf("missing or invalid static candidate mask")
+			}
+			diag.CandidatePairsMeasured = true
+			for i := range finalTrackers {
+				for j := i + 1; j < len(finalTrackers); j++ {
+					predicted := mask[i*len(finalTrackers)+j]
+					actual := rustConflictKinds(finalTrackers[i], finalTrackers[j]) != 0
+					switch {
+					case predicted && actual:
+						diag.CandidateTP++
+					case predicted:
+						diag.CandidateFP++
+					case actual:
+						diag.CandidateFN++
+					}
+				}
+			}
+		}
 		// Diagnostic only; past canonical footprints never influence BEACON's actual execution.
 		if os.Getenv("BEACON_HISTORY_DIAGNOSTICS") == "1" && r.plannerMode == "no-feedback" && r.bridge != nil {
 			historical, hits, err := r.bridge.history.predict(r.block)

@@ -161,13 +161,15 @@ func (o RustSymbGraphRunnerOptions) Scope() string {
 }
 
 type RustSymbGraphDiagnostics struct {
-	HistoryMeasured                    bool
-	HistoryHits                        int
-	HistoryTP, HistoryFP, HistoryFN    uint64
-	SchedulePairsMeasured              bool
-	ScheduleTP, ScheduleFP, ScheduleFN uint64
-	Variant                            string
-	MiddlewareReplaySummary            string
+	CandidatePairsMeasured                bool
+	CandidateTP, CandidateFP, CandidateFN uint64
+	HistoryMeasured                       bool
+	HistoryHits                           int
+	HistoryTP, HistoryFP, HistoryFN       uint64
+	SchedulePairsMeasured                 bool
+	ScheduleTP, ScheduleFP, ScheduleFN    uint64
+	Variant                               string
+	MiddlewareReplaySummary               string
 
 	PlanNanos                         uint64
 	PlanRequestBuildNanos             uint64

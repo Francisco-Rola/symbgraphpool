@@ -27,16 +27,20 @@ def validate_design(rows, blocks, tx, samples, workers):
         ss=[s for ww,s in groups if ww==w]
         if len(ss)!=samples or any(groups[w,s]!=set(range(1,blocks+1)) for s in ss): raise ValueError(f'wrong samples/blocks for {w}')
 
+BASELINE_STRATEGIES = {'serial-reference':'cosmos-wasmd-direct-serial', 'blockstm':'cosmos-wasmd-block-stm', 'ariafb':'cosmos-wasmd-aria-fb', 'vegeta':'cosmos-wasmd-vegeta'}
+
 def check_match(ref, rows, mode):
     if set(ref)!=set(rows): raise ValueError(f'{mode}: missing/extra records')
     for key,r in rows.items():
         a=ref[key]
-        if r.get('middleware_planner')!=mode: raise ValueError(f'{mode}: wrong planner at {key}')
-        for field in ('matched_serial_nanos','transactions','serial_commit_hash','serial_commit_version','evaluator_sha256','compute_scale','go_iterations_per_nano','iavl_cache_size','iavl_sync_pruning'):
+        if mode not in BASELINE_STRATEGIES and r.get('middleware_planner')!=mode: raise ValueError(f'{mode}: wrong planner at {key}')
+        for field in ('transactions','serial_commit_hash','serial_commit_version','evaluator_sha256','compute_scale','go_iterations_per_nano','iavl_cache_size','iavl_sync_pruning'):
             if field not in r or field not in a or r[field]!=a[field]: raise ValueError(f'{mode}: unmatched {field} at {key}')
+        if r.get('historical_serial_nanos',r['matched_serial_nanos']) != a['matched_serial_nanos']: raise ValueError(f'{mode}: canonical serial timing mismatch at {key}')
+        if mode not in BASELINE_STRATEGIES and r['matched_serial_nanos'] != a['matched_serial_nanos']: raise ValueError(f'{mode}: matched serial timing mismatch at {key}')
         if not r['serial_commit_hash'] or r['matched_serial_nanos']<=0: raise ValueError('missing commit or timing')
         if r['post_consensus_nanos']<=0 or r['strategy_total_nanos']<=0: raise ValueError('bad timing')
-        if r.get('reused_transactions',0)+r['reexecutions']!=r['transactions']: raise ValueError('inconsistent reuse accounting')
+        if mode not in BASELINE_STRATEGIES and r.get('reused_transactions',0)+r['reexecutions']!=r['transactions']: raise ValueError('inconsistent reuse accounting')
 
 def safe_ratio(a,b): return a/b if b else None
 
@@ -45,14 +49,18 @@ def summarize(rows, mode):
     for (ds,w,s,b),r in rows.items(): groups[ds,w,s].append(r)
     for (ds,w,s),rs in sorted(groups.items()):
         total=lambda f: sum(r.get(f,0) for r in rs)
-        serial=total('matched_serial_nanos'); pre=total('pre_consensus_nanos'); post=total('post_consensus_nanos'); tx=total('transactions')
+        serial=sum(r.get('historical_serial_nanos',r['matched_serial_nanos']) for r in rs); pre=total('pre_consensus_nanos'); post=total('post_consensus_nanos'); tx=total('transactions')
         out=dict(dataset=ds,mode=mode,workers=w,sample=s,blocks=len(rs),transactions=tx,serial_ms=serial/1e6,pre_ms=pre/1e6,post_ms=post/1e6,total_ms=total('strategy_total_nanos')/1e6,planning_ms=total('symb_plan_nanos')/1e6,acquisition_ms=total('conflict_analysis_nanos')/1e6,feedback_ms=(total('symb_feedback_build_nanos')+total('symb_rust_feedback_nanos'))/1e6,validation_ms=total('validation_nanos')/1e6,replay_ms=total('replay_execution_nanos')/1e6,post_speedup=serial/post,reuse_fraction=total('reused_transactions')/tx,replays=total('reexecutions'),attempts=total('execution_attempts'),mean_dag_parallelism=statistics.mean(r.get('symb_dag_parallelism',0) for r in rs),mean_logical_edges=total('symb_logical_candidate_edges')/len(rs),mean_oracle_edges=total('symb_oracle_conflict_edges')/len(rs) if all(r.get('symb_oracle_measured', True) for r in rs) else None)
         out['oracle_ms']=total('symb_oracle_nanos')/1e6 if all(r.get('symb_oracle_measured', True) for r in rs) else None
         out['feedback_observations']=total('symb_feedback_observations') if all('symb_feedback_observations' in r for r in rs) else None
-        for label,window in [('0ms',lambda r:0),('100ms',lambda r:1e8),('300ms',lambda r:3e8),('1000ms',lambda r:1e9),('2000ms',lambda r:2e9),('025serial',lambda r:.25*r['matched_serial_nanos']),('05serial',lambda r:.5*r['matched_serial_nanos']),('1serial',lambda r:r['matched_serial_nanos'])]:
+        for label,window in [('0ms',lambda r:0),('100ms',lambda r:1e8),('300ms',lambda r:3e8),('1000ms',lambda r:1e9),('2000ms',lambda r:2e9),('025serial',lambda r:.25*r.get('historical_serial_nanos',r['matched_serial_nanos'])),('05serial',lambda r:.5*r.get('historical_serial_nanos',r['matched_serial_nanos'])),('1serial',lambda r:r.get('historical_serial_nanos',r['matched_serial_nanos']))]:
             tail=sum(r['post_consensus_nanos']+max(0,r.get('pre_consensus_nanos',0)-window(r)) for r in rs)
             out['tail_ms_'+label]=tail/1e6;out['tail_speedup_'+label]=serial/tail
             out['tail_feedback_ms_'+label]=(tail+total('symb_feedback_build_nanos')+total('symb_rust_feedback_nanos'))/1e6
+        candidate=[r.get('candidate_pairs_measured',False) for r in rs]
+        if any(candidate) and not all(candidate): raise ValueError('partial candidate diagnostics')
+        for k in ('candidate_tp','candidate_fp','candidate_fn'):
+            out[k]=total(k) if all(candidate) else None
         measured=[r.get('schedule_pairs_measured',False) for r in rs]
         if any(measured) and not all(measured): raise ValueError('partial diagnostics')
         tp,fp,fn=(total(k) for k in ('schedule_tp','schedule_fp','schedule_fn'))
@@ -74,7 +82,7 @@ def main():
     ref=load(a.serial,'cosmos-wasmd-direct-serial');validate_design(ref,a.expected_blocks,a.expected_tx,a.expected_samples,list(map(int,a.workers.split(','))))
     out=[]
     for arg in a.inputs:
-        mode,path=arg.split('=',1);rows=load(path,'cosmos-wasmd-symbgraph-rust');check_match(ref,rows,mode);out.extend(summarize(rows,mode))
+        mode,path=arg.split('=',1);rows=load(path,BASELINE_STRATEGIES.get(mode,'cosmos-wasmd-symbgraph-rust'));check_match(ref,rows,mode);out.extend(summarize(rows,mode))
     with a.output.open('w',newline='') as f:
         w=csv.DictWriter(f,fieldnames=list(out[0]));w.writeheader();w.writerows(out)
     print(f'Validated matched states, wrote {a.output}')

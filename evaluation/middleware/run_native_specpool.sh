@@ -41,6 +41,14 @@ case "$PROFILE_VARIANT" in original|audited) ;; *) echo 'Unknown NativeMix profi
 [[ "$MIX_GRID" != 1 || "$PROFILE_VARIANT" == original ]] || { echo "Mix grid requires original profiles" >&2; exit 2; }
 # Explicit study settings; defaults preserve the earlier pilot configurations.
 CONFLICTLAB_ONLY="${MW_CONFLICTLAB_ONLY:-0}"
+SKIP_MIX="${MW_SKIP_NATIVE_MIX:-0}"
+HOT_GRID="${MW_HOT_GRID:-0 9000}"
+FULL_BASELINES="${MW_FULL_BASELINES:-0}"
+GRANULARITY="${MW_NATIVE_GRANULARITY:-fine}"
+DIAG_ONLY="${MW_DIAGNOSTICS_ONLY:-0}"
+for flag in "$SKIP_MIX" "$FULL_BASELINES" "$DIAG_ONLY"; do [[ "$flag" =~ ^[01]$ ]] || exit 2; done
+case "$GRANULARITY" in fine|resource|profile) ;; *) exit 2;; esac
+for hot in $HOT_GRID; do [[ "$hot" =~ ^[0-9]+$ && "$hot" -le 10000 ]] || exit 2; done
 CL_LANES="${MW_CL_LANES:-1 4 16 64 $TX}"
 CL_WORK="${MW_CL_WORK_ITERATIONS:-131072}"
 CL_STORAGE_ROUNDS="${MW_CL_STORAGE_ROUNDS:-3}"
@@ -69,13 +77,13 @@ for lanes in $(printf '%s\n' "${cl_lanes[@]}" | awk -v n="$TX" '$1<=n&&!seen[$1]
  done
 done
 if [[ "$CONFLICTLAB_ONLY" != 1 ]]; then
-for hot in 0 9000; do
+for hot in $HOT_GRID; do
  name="miniwarehouse-hot-$hot"; DATASETS+=("$name")
  python3 evaluation/workloads/generate_native_apps.py miniwarehouse --output-dir "$OUT/inputs/$name" --blocks "$BLOCKS" --transactions "$TX" --hot-warehouse-bps "$hot"
 done
 fi
 fi
-if [[ "$CONFLICTLAB_ONLY" != 1 ]]; then
+if [[ "$CONFLICTLAB_ONLY" != 1 && "$SKIP_MIX" != 1 ]]; then
  DATASETS+=(native-mix)
  python3 evaluation/workloads/generate_native_apps.py native-mix --output-dir "$OUT/inputs/native-mix" --blocks "$BLOCKS" --transactions "$TX"
  if [[ "$MIX_GRID" == 1 ]]; then
@@ -92,6 +100,10 @@ NATIVE_PROFILES="$OUT/native-profiles"
 python3 evaluation/middleware/stage_nft_profile_audit.py "$ROOT/benchmarks/symbolic/native-s3" "$NATIVE_PROFILES" "$PROFILE_VARIANT"
 (cd "$NATIVE_PROFILES" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$OUT/profiles.sha256"
 python3 evaluation/middleware/check_native_inputs.py "$OUT/inputs"
+if [[ "$GRANULARITY" != fine ]]; then
+ [[ "$SKIP_MIX" == 1 && "$DIAG_ONLY" == 1 ]] || { echo 'Coarsening requires native diagnostic-only campaign without NativeMix'; exit 2; }
+ python3 evaluation/middleware/coarsen_native_profiles.py "$OUT/inputs" "$GRANULARITY"
+fi
 find "$OUT/inputs" -type f -print0 | sort -z | xargs -0 sha256sum > "$OUT/inputs.sha256"
 printf '%s\n' "${DATASETS[@]}" > "$OUT/datasets.txt"
 printf 'blocks=%s\ntransactions=%s\nsamples=%s\nworkers=%s\nmodes=%s\ntiming_oracle=%s\nlegacy_feedback=%s\nverify_sparse_feedback=%s\n' "$BLOCKS" "$TX" "$SAMPLES" "$WORKERS" "$MODES" "$BEACON_HINDSIGHT_ORACLE" "${BEACON_LEGACY_PROFILE_FEEDBACK:-0}" "${BEACON_VERIFY_SPARSE_FEEDBACK:-0}" > "$OUT/design.txt"
@@ -101,6 +113,7 @@ printf 'conflictlab_only=%s\nconflictlab_lanes=%s\nconflictlab_work_iterations=%
 printf 'replay_diagnostics=%s\nhistory_diagnostics=%s\npair_modes=%s\npair_samples=%s\n' "${BEACON_REPLAY_DIAGNOSTICS:-0}" "${MW_HISTORY_DIAGNOSTICS:-0}" "${MW_PAIR_MODES:-contract-reuse symbolic}" "$PAIR_SAMPLES" >> "$OUT/design.txt"
 if [[ "$PAPER_EVAL_PROFILE" == paper && "${BEACON_REPLAY_DIAGNOSTICS:-0}" == 1 ]]; then echo 'Disable replay diagnostics for publication timing.' >&2; exit 2; fi
 if [[ "$PAPER_EVAL_PROFILE" == paper && "${BEACON_VERIFY_INDEXED_PREDICATES:-0}" == 1 ]]; then echo 'Disable indexed differential checks for paper timing.' >&2; exit 2; fi
+printf 'full_baselines=%s\nwarehouse_hotness=%s\nskip_native_mix=%s\ngranularity=%s\ndiagnostics_only=%s\n' "$FULL_BASELINES" "$HOT_GRID" "$SKIP_MIX" "$GRANULARITY" "$DIAG_ONLY" >> "$OUT/design.txt"
 if [[ "${PREPARE_ONLY:-0}" == 1 ]]; then echo "Prepared inputs: $OUT"; exit 0; fi
 # Use one binary and one calibration, not separate builds per mode.
 if [[ "$PAPER_EVAL_PROFILE" == paper && "${BEACON_VERIFY_SPARSE_FEEDBACK:-0}" == 1 ]]; then echo "Disable differential instrumentation for publication timing." >&2; exit 2; fi
@@ -127,20 +140,29 @@ run_set() {
  IFS=, read -ra wa <<< "$workers"
  # Alternate the relative order of primary modes between datasets (reduce drift bias).
  for mode in $modes; do
-  export VEGETA_S3_RUST_ACG_PLANNER="$mode"
+  case "$mode" in
+   blockstm|ariafb|vegeta) export EVAL_WASMD_ONLY_STRATEGY="$mode" VEGETA_S3_RUST_ACG_PLANNER=symbolic;;
+   *) export EVAL_WASMD_ONLY_STRATEGY=symbgraph-rust VEGETA_S3_RUST_ACG_PLANNER="$mode";;
+  esac
   mkdir -p "$base/$mode/raw"
   for w in "${wa[@]}"; do cp "$base/serial-reference/raw/records-w${w}-serial.jsonl" "$base/$mode/raw/"; done
   run "$name" "$mode" "$base/$mode" "$workers" "$samples"
  done
  local args=(); for mode in $modes; do args+=("$mode=$base/$mode/records.jsonl"); done
+ if [[ "$FULL_BASELINES" == 1 && "$base" == "$OUT/timing/"* ]]; then
+  for mode in serial-reference; do args+=("$mode=$base/$mode/records.jsonl"); done
+ fi
  python3 evaluation/middleware/summarize_native_specpool.py --expected-blocks "$BLOCKS" --expected-tx "$TX" --expected-samples "$samples" --workers "$workers" --serial "$base/serial-reference/records.jsonl" --output "$base/summary.csv" "${args[@]}"
 }
 idx=0
+if [[ "$DIAG_ONLY" != 1 ]]; then
 for name in "${DATASETS[@]}"; do
- modes="$MODES"; if (( idx % 2 )); then modes="$(echo "$MODES" | awk '{for(i=NF;i>=1;i--)printf "%s%s",$i,(i==1?"\n":" ")}')"; fi
+ modes="$MODES"; if [[ "$FULL_BASELINES" == 1 ]]; then modes="$modes blockstm ariafb vegeta"; fi
+ if (( idx % 2 )); then modes="$(echo "$modes" | awk '{for(i=NF;i>=1;i--)printf "%s%s",$i,(i==1?"\n":" ")}')"; fi
  run_set "$name" "$OUT/timing/$name" "$WORKERS" "$SAMPLES" "$modes"
  idx=$((idx+1))
 done
+fi
 # Pairwise closure diagnostics are separate so they do not contaminate timing.
 if [[ "${RUN_PAIR_DIAGNOSTICS:-1}" == 1 ]]; then
  export BEACON_SCHEDULE_PAIR_DIAGNOSTICS=1 BEACON_HINDSIGHT_ORACLE=1

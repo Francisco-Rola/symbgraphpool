@@ -1442,6 +1442,34 @@ fn materialize_atomic_equivalence_groups(
     Ok(true)
 }
 
+/// Per-thread planner counters: reset at the start of an instrumented build.
+/// Counts concern non-compacted relationships, not all graph edges.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IndexedInferenceCounts {
+    pub indexed: u64,
+    pub indexed_above_old_limit: u64,
+    pub scalar_small_or_invalid: u64,
+    pub scalar_history_or_disabled: u64,
+}
+thread_local! {
+    static INDEXED_COUNTS: std::cell::Cell<Option<IndexedInferenceCounts>> =
+        std::cell::Cell::new(None);
+}
+pub fn start_indexed_inference_counts(enabled: bool) {
+    INDEXED_COUNTS.with(|c| c.set(enabled.then(IndexedInferenceCounts::default)));
+}
+pub fn finish_indexed_inference_counts() -> IndexedInferenceCounts {
+    INDEXED_COUNTS.with(|c| c.replace(None).unwrap_or_default())
+}
+fn count_indexed_inference(update: impl FnOnce(&mut IndexedInferenceCounts)) {
+    INDEXED_COUNTS.with(|cell| {
+        if let Some(mut counts) = cell.get() {
+            update(&mut counts);
+            cell.set(Some(counts));
+        }
+    });
+}
+
 // Do not prune False pairs when historical evidence permits them to materialize.
 // This helper also provides an opt-in differential check on the actual benchmark inputs.
 fn indexed_static_pairs(
@@ -1454,9 +1482,19 @@ fn indexed_static_pairs(
     if mode.has_candidate_miss_history()
         || std::env::var("BEACON_DISABLE_INDEXED_PREDICATES").as_deref() == Ok("1")
     {
+        count_indexed_inference(|c| c.scalar_history_or_disabled += 1);
         return None;
     }
-    let indexed = predicate.indexed_nonfalse_pairs(left, right, same_bucket)?;
+    let Some(indexed) = predicate.indexed_nonfalse_pairs(left, right, same_bucket) else {
+        count_indexed_inference(|c| c.scalar_small_or_invalid += 1);
+        return None;
+    };
+    count_indexed_inference(|c| {
+        c.indexed += 1;
+        if left.len().saturating_mul(right.len()) > 1_048_576 {
+            c.indexed_above_old_limit += 1;
+        }
+    });
     if std::env::var("BEACON_VERIFY_INDEXED_PREDICATES").as_deref() == Ok("1") {
         let mut scalar = Vec::new();
         for (i, &(left_instance, left_bindings)) in left.iter().enumerate() {

@@ -54,3 +54,10 @@ mw-paper-primary-initial-compact.tar.gz
 /.venv-plots/
 /mw-local-plots.tar.gz
 /benchmark-results/
+
+# Middleware redesign artifacts
+/BEACON_review_redesign.patch
+/mw-*-compact.tar.gz
+/mw-*-upload.tar.gz
+/benchmark-results/
+/.venv-plots/

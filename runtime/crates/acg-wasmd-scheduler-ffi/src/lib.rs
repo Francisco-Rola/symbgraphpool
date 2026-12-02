@@ -202,6 +202,10 @@ struct PlanningTimings {
     rust_decode_nanos: u64,
     resolve_components_nanos: u64,
     candidate_graph_nanos: u64,
+    indexed_relationships: u64,
+    indexed_large_relationships: u64,
+    scalar_small_or_invalid: u64,
+    scalar_history_or_disabled: u64,
     scheduler_nanos: u64,
     projection_nanos: u64,
     feedback_pairs_nanos: u64,
@@ -559,6 +563,7 @@ impl SchedulerState {
         timings.resolve_components_nanos = nanos_u64(started.elapsed());
 
         let started = Instant::now();
+        acg_candidate_graph::start_indexed_inference_counts(self.dependency_diagnostics);
         let atomic_build = self
             .prepared_candidate_builder
             .build_weighted_atomic(
@@ -581,7 +586,13 @@ impl SchedulerState {
                         .independent_observations_before_softening,
                 },
             )
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string());
+        let counts = acg_candidate_graph::finish_indexed_inference_counts();
+        timings.indexed_relationships = counts.indexed;
+        timings.indexed_large_relationships = counts.indexed_above_old_limit;
+        timings.scalar_small_or_invalid = counts.scalar_small_or_invalid;
+        timings.scalar_history_or_disabled = counts.scalar_history_or_disabled;
+        let atomic_build = atomic_build?;
         let logical_component_edges = atomic_build.logical_component_edges();
         let candidate_provenances = atomic_build.candidate_provenance_map().clone();
         let graph = atomic_build.into_graph();

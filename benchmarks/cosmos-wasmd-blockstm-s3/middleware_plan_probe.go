@@ -56,6 +56,10 @@ func runMiddlewarePlanProbe(repoRoot, symbolicDir, planPath, dataset string, dia
 		row["rust_decode_nanos"] = t.RustDecodeNanos
 		row["resolve_components_nanos"] = t.ResolveComponentsNanos
 		row["candidate_graph_nanos"] = t.CandidateGraphNanos
+		row["indexed_relationships"] = t.IndexedRelationships
+		row["indexed_large_relationships"] = t.IndexedLargeRelationships
+		row["scalar_small_or_invalid"] = t.ScalarSmallOrInvalid
+		row["scalar_history_or_disabled"] = t.ScalarHistoryOrDisabled
 		row["scheduler_nanos"] = t.SchedulerNanos
 		row["projection_nanos"] = t.ProjectionNanos
 		row["feedback_pairs_nanos"] = t.FeedbackPairsNanos

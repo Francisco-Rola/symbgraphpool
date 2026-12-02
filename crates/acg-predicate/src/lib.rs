@@ -322,8 +322,8 @@ impl CompiledPredicate {
     /// Evaluate one oriented relationship in bulk. Return every True or Unknown pair,
     /// in the same left-major order as the scalar nested loops. False pairs are absent.
     /// The caller must NOT use this to prune pairs when learned candidate-miss history
-    /// makes False pairs eligible for materialization. A bounded scratch matrix avoids
-    /// unbounded memory consumption; small or oversized relationships use scalar evaluation.
+    /// makes False pairs eligible for materialization. A bounded row buffer avoids
+    /// unbounded scratch memory; small relationships use scalar evaluation.
     /// `same_bucket` means the identical input slice is used on both sides (left < right).
     pub fn indexed_nonfalse_pairs(
         &self,
@@ -332,96 +332,87 @@ impl CompiledPredicate {
         same_bucket: bool,
     ) -> Option<Vec<(usize, usize, PredicateResult)>> {
         let cells = left.len().checked_mul(right.len())?;
-        if !(64..=1_048_576).contains(&cells) || (same_bucket && left.len() != right.len()) {
+        if cells < 64 || (same_bucket && left.len() != right.len()) {
             return None;
         }
-        let width = right.len();
-        let mut results = vec![PredicateResult::False; cells];
-        for clause in &self.clauses {
-            // Guards depend only on their own component. Resolve each once per clause,
-            // including Unknown guards. False guards eliminate a component for this clause.
-            let right_guards: Vec<_> = right
-                .iter()
-                .map(|(_, bindings)| clause.right_guard.evaluate(bindings))
-                .collect();
-            let scope = |instance: InstanceId| {
-                clause.require_same_contract_instance.then_some(instance)
-            };
-            let mut active = HashMap::<Option<InstanceId>, Vec<usize>>::new();
-            let mut incomplete = HashMap::<Option<InstanceId>, Vec<usize>>::new();
-            let mut index = HashMap::<(Option<InstanceId>, BindingKey), Vec<usize>>::new();
-            for (j, &(instance, bindings)) in right.iter().enumerate() {
-                if right_guards[j] == PredicateResult::False {
-                    continue;
-                }
-                let instance_scope = scope(instance);
-                active.entry(instance_scope).or_default().push(j);
-                if let CompiledKeyMatch::InputEquality { right: expression, .. } = &clause.key_match {
-                    let keys = bindings.get_cached(expression);
-                    if !keys.complete {
-                        incomplete.entry(instance_scope).or_default().push(j);
-                    }
-                    for key in &keys.values {
-                        index.entry((instance_scope, key.clone())).or_default().push(j);
-                    }
-                }
-            }
-            for (i, &(instance, bindings)) in left.iter().enumerate() {
-                let left_guard = clause.left_guard.evaluate(bindings);
-                if left_guard == PredicateResult::False {
-                    continue;
-                }
-                let instance_scope = scope(instance);
-                let mut emit = |j: usize, key_result: PredicateResult| {
-                    if same_bucket && j <= i {
-                        return;
-                    }
-                    let result = key_result.and(left_guard).and(right_guards[j]);
-                    let cell = &mut results[i * width + j];
-                    *cell = cell.or(result);
+        // Bound scratch storage independently of relationship size. The right-hand
+        // indexes are built once per tile and reused across all left rows. A row is
+        // completed across every alternative clause before emitting non-false pairs.
+        const MAX_CELLS: usize = 1_048_576;
+        let mut output = Vec::new();
+        for (tile, right) in right.chunks(MAX_CELLS).enumerate() {
+            let offset = tile * MAX_CELLS;
+            let width = right.len();
+            let mut indexes = Vec::with_capacity(self.clauses.len());
+            for clause in &self.clauses {
+                let right_guards: Vec<_> = right.iter()
+                    .map(|(_, bindings)| clause.right_guard.evaluate(bindings)).collect();
+                let scope = |instance: InstanceId| {
+                    clause.require_same_contract_instance.then_some(instance)
                 };
-                match &clause.key_match {
-                    CompiledKeyMatch::WholeResource | CompiledKeyMatch::Unresolved => {
-                        let key_result = if matches!(&clause.key_match, CompiledKeyMatch::WholeResource) {
-                            PredicateResult::True
-                        } else {
-                            PredicateResult::Unknown
-                        };
-                        if let Some(matches) = active.get(&instance_scope) {
-                            for &j in matches {
-                                emit(j, key_result);
-                            }
+                let mut active = HashMap::<Option<InstanceId>, Vec<usize>>::new();
+                let mut incomplete = HashMap::<Option<InstanceId>, Vec<usize>>::new();
+                let mut index = HashMap::<(Option<InstanceId>, BindingKey), Vec<usize>>::new();
+                for (j, &(instance, bindings)) in right.iter().enumerate() {
+                    if right_guards[j] == PredicateResult::False { continue; }
+                    let instance_scope = scope(instance);
+                    active.entry(instance_scope).or_default().push(j);
+                    if let CompiledKeyMatch::InputEquality { right: expression, .. } = &clause.key_match {
+                        let keys = bindings.get_cached(expression);
+                        if !keys.complete { incomplete.entry(instance_scope).or_default().push(j); }
+                        for key in &keys.values {
+                            index.entry((instance_scope, key.clone())).or_default().push(j);
                         }
                     }
-                    CompiledKeyMatch::InputEquality { left: expression, .. } => {
-                        let keys = bindings.get_cached(expression);
-                        // Any incomplete operand makes a nonmatch Unknown, never False.
-                        // Emit Unknown first; a concrete matching key upgrades it to True
-                        // when both guards are True. This is exactly compare_key_sets.
-                        let unknown = if keys.complete {
-                            incomplete.get(&instance_scope)
-                        } else {
-                            active.get(&instance_scope)
-                        };
-                        if let Some(matches) = unknown {
-                            for &j in matches {
-                                emit(j, PredicateResult::Unknown);
+                }
+                indexes.push((right_guards, active, incomplete, index));
+            }
+            let mut results = vec![PredicateResult::False; width];
+            for (i, &(instance, bindings)) in left.iter().enumerate() {
+                if same_bucket && i >= offset + width - 1 { continue; }
+                results.fill(PredicateResult::False);
+                for (clause, (right_guards, active, incomplete, index)) in self.clauses.iter().zip(&indexes) {
+                    let left_guard = clause.left_guard.evaluate(bindings);
+                    if left_guard == PredicateResult::False { continue; }
+                    let instance_scope = clause.require_same_contract_instance.then_some(instance);
+                    let mut emit = |j: usize, key_result: PredicateResult| {
+                        if same_bucket && offset + j <= i { return; }
+                        let result = key_result.and(left_guard).and(right_guards[j]);
+                        results[j] = results[j].or(result);
+                    };
+                    match &clause.key_match {
+                        CompiledKeyMatch::WholeResource | CompiledKeyMatch::Unresolved => {
+                            let key_result = if matches!(&clause.key_match, CompiledKeyMatch::WholeResource) {
+                                PredicateResult::True
+                            } else { PredicateResult::Unknown };
+                            if let Some(matches) = active.get(&instance_scope) {
+                                for &j in matches { emit(j, key_result); }
                             }
                         }
-                        for key in &keys.values {
-                            if let Some(matches) = index.get(&(instance_scope, key.clone())) {
-                                for &j in matches {
-                                    emit(j, PredicateResult::True);
+                        CompiledKeyMatch::InputEquality { left: expression, .. } => {
+                            let keys = bindings.get_cached(expression);
+                            let unknown = if keys.complete { incomplete.get(&instance_scope) }
+                                else { active.get(&instance_scope) };
+                            if let Some(matches) = unknown {
+                                for &j in matches { emit(j, PredicateResult::Unknown); }
+                            }
+                            for key in &keys.values {
+                                if let Some(matches) = index.get(&(instance_scope, key.clone())) {
+                                    for &j in matches { emit(j, PredicateResult::True); }
                                 }
                             }
                         }
                     }
                 }
+                output.extend(results.iter().copied().enumerate().filter_map(|(j, result)| {
+                    (result != PredicateResult::False).then_some((i, offset + j, result))
+                }));
             }
         }
-        Some(results.into_iter().enumerate().filter_map(|(offset, result)| {
-            (result != PredicateResult::False).then_some((offset / width, offset % width, result))
-        }).collect())
+        // Normally there is just one right tile (including every paper batch).
+        // If a very wide relationship requires several, restore global left-major order.
+        if right.len() > MAX_CELLS { output.sort_unstable_by_key(|&(i, j, _)| (i, j)); }
+        Some(output)
     }
 
     /// Diagnostic evaluation retaining one result per alternative clause and the reasons for

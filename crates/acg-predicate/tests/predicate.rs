@@ -532,6 +532,42 @@ fn middleware_indexed_predicates_bound_scratch_memory() {
     let small = vec![(InstanceId(1), &binding); 2];
     let large = vec![(InstanceId(1), &binding); 1025];
     assert!(pred.indexed_nonfalse_pairs(&small, &small, true).is_none());
-    assert!(pred.indexed_nonfalse_pairs(&large, &large, true).is_none());
+    let indexed = pred.indexed_nonfalse_pairs(&large, &large, true).unwrap();
+    assert_eq!(indexed.len(), 1025 * 1024 / 2);
+    assert!(indexed.iter().all(|&(i, j, result)| i < j && result == PredicateResult::True));
+    assert!(indexed.windows(2).all(|p| (p[0].0, p[0].1) < (p[1].0, p[1].1)));
     assert!(pred.indexed_nonfalse_pairs(&[], &small, false).is_none());
+}
+
+#[test]
+fn middleware_indexed_predicates_above_old_limit_match_scalar() {
+    let template = PredicateTemplate { clauses: vec![
+        predicate_clause(input_equality("account", "recipient"),
+            ("enabled == true", DependencyKind::Input), ClauseResolution::Conditional, Vec::new()),
+        predicate_clause(input_equality("(lines[i].warehouse, lines[i].item)", "(warehouse, item)"),
+            ("state.balance > 0", DependencyKind::State), ClauseResolution::Conditional, Vec::new()),
+    ] };
+    let pred = CompiledPredicate::compile(&template);
+    // Sparse true and unknown pairs, multi-clause/asymmetric equality, two instances.
+    let bindings: Vec<_> = (0..1025).map(|i| {
+        let mut v = json!({"account": i % 37, "recipient": (i + 1) % 37,
+            "enabled": i % 3 != 0, "warehouse": i % 13, "item": 7,
+            "lines": [{"warehouse": i % 13,"item":7}]});
+        if i % 19 == 0 { v.as_object_mut().unwrap().remove("recipient"); }
+        (InstanceId((i % 2) as u32), InputBindings::from_value(v))
+    }).collect();
+    let left: Vec<_> = bindings.iter().map(|(i,b)| (*i,b)).collect();
+    let right: Vec<_> = left.iter().rev().copied().collect();
+    for (r, same) in [(&left[..],true),(&right[..],false)] {
+        let indexed = pred.indexed_nonfalse_pairs(&left,r,same).unwrap();
+        let mut scalar = Vec::new();
+        for (i,&(li,lb)) in left.iter().enumerate() {
+            for (j,&(ri,rb)) in r.iter().enumerate() {
+                if same && j <= i { continue; }
+                let result = pred.evaluate(li,lb,ri,rb);
+                if result != PredicateResult::False { scalar.push((i,j,result)); }
+            }
+        }
+        assert_eq!(indexed,scalar);
+    }
 }

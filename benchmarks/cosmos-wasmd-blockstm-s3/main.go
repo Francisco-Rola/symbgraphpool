@@ -150,6 +150,10 @@ type Calibration struct {
 }
 
 type Record struct {
+	CandidatePairsMeasured               bool    `json:"candidate_pairs_measured,omitempty"`
+	CandidateTP                          uint64  `json:"candidate_tp,omitempty"`
+	CandidateFP                          uint64  `json:"candidate_fp,omitempty"`
+	CandidateFN                          uint64  `json:"candidate_fn,omitempty"`
 	HistoryMeasured                      bool    `json:"history_measured,omitempty"`
 	HistoryHits                          int     `json:"history_hits,omitempty"`
 	HistoryTP                            uint64  `json:"history_tp,omitempty"`
@@ -2403,7 +2407,7 @@ func main() {
 					cumulativeBlockSTMNanos += uint64(stmWall.Nanoseconds())
 					cumulativeBlockSTMTx += uint64(len(block.Transactions))
 					cumulativeBlockSTMAttempts += stmA
-					stmRec := Record{SchemaVersion: 1, Dataset: *datasetLabel, Sample: sample, BlockNumber: block.BlockNumber, Strategy: "cosmos-wasmd-block-stm", Workers: *workers, MatchedSerialNanos: serialNanos, HistoricalSerialNanos: serialNanos, StrategyTotalNanos: uint64(stmWall.Nanoseconds()), PostConsensusNanos: uint64(stmWall.Nanoseconds()), Transactions: len(block.Transactions), ExecutionAttempts: stmA, Reexecutions: stmA - uint64(len(block.Transactions)), SerialEquivalent: stmEq, SerialReferenceScope: "historical-block-order", ComputeMetric: cal.Metric, ComputeScale: *scale, GoIterationsPerNano: *iterPerNs, CosmosSDKVersion: cosmosSDKVersion, WasmdVersion: wasmdVersion, IAVLCacheSize: benchmarkIAVLCacheSize, IAVLSyncPruning: benchmarkIAVLSyncPruning, EvaluatorSHA256: evaluatorSHA256, BaselineScope: baselineScope, BlockSTMPreEstimate: preEstimate}
+					stmRec := Record{SchemaVersion: 1, Dataset: *datasetLabel, Sample: sample, BlockNumber: block.BlockNumber, Strategy: "cosmos-wasmd-block-stm", SerialCommitVersion: stm.app.LastCommitID().Version, SerialCommitHash: hex.EncodeToString(stm.app.LastCommitID().Hash), Workers: *workers, MatchedSerialNanos: serialNanos, HistoricalSerialNanos: serialNanos, StrategyTotalNanos: uint64(stmWall.Nanoseconds()), PostConsensusNanos: uint64(stmWall.Nanoseconds()), Transactions: len(block.Transactions), ExecutionAttempts: stmA, Reexecutions: stmA - uint64(len(block.Transactions)), SerialEquivalent: stmEq, SerialReferenceScope: "historical-block-order", ComputeMetric: cal.Metric, ComputeScale: *scale, GoIterationsPerNano: *iterPerNs, CosmosSDKVersion: cosmosSDKVersion, WasmdVersion: wasmdVersion, IAVLCacheSize: benchmarkIAVLCacheSize, IAVLSyncPruning: benchmarkIAVLSyncPruning, EvaluatorSHA256: evaluatorSHA256, BaselineScope: baselineScope, BlockSTMPreEstimate: preEstimate}
 					if stmRec.StrategyTotalNanos > 0 {
 						stmRec.MatchedSerialSpeedup = float64(stmRec.MatchedSerialNanos) / float64(stmRec.StrategyTotalNanos)
 					}
@@ -2478,7 +2482,7 @@ func main() {
 						panic(fmt.Sprintf("aria-fb canonical state mismatch sample=%d block=%d fallback=%v semantic=%v order=%v", sample, block.BlockNumber, canonicalFallback, semanticFallback, ariaRunner.LastSerializationOrder()))
 					}
 					ariaRec := Record{
-						SchemaVersion: 1, Dataset: *datasetLabel, Sample: sample, BlockNumber: block.BlockNumber, Strategy: "cosmos-wasmd-aria-fb", Workers: *workers,
+						SchemaVersion: 1, Dataset: *datasetLabel, Sample: sample, BlockNumber: block.BlockNumber, Strategy: "cosmos-wasmd-aria-fb", SerialCommitVersion: aria.app.LastCommitID().Version, SerialCommitHash: hex.EncodeToString(aria.app.LastCommitID().Hash), Workers: *workers,
 						MatchedSerialNanos: serialNanos, HistoricalSerialNanos: serialNanos, StrategyTotalNanos: strategyNanos, PostConsensusNanos: ariaStats.PostConsensusNanos + ariaHistoricalFallbackNanos, PostIncludesCanonicalFallback: true, Transactions: len(block.Transactions),
 						ExecutionAttempts: ariaStats.Attempts, Reexecutions: ariaStats.Reexecutions, SerialEquivalent: ariaEq, SerialReferenceScope: "historical-block-order", ComputeMetric: cal.Metric, ComputeScale: *scale,
 						GoIterationsPerNano: *iterPerNs, CosmosSDKVersion: cosmosSDKVersion, WasmdVersion: wasmdVersion, IAVLCacheSize: benchmarkIAVLCacheSize, IAVLSyncPruning: benchmarkIAVLSyncPruning, EvaluatorSHA256: evaluatorSHA256, BaselineScope: ariaFBScope, BlockSTMPreEstimate: false,
@@ -2557,7 +2561,7 @@ func main() {
 						ConflictAnalysisNanos: symbStats.ConflictAnalysisNanos,
 						ReusedTransactions:    symbStats.Reused, ValidationNanos: symbDiag.ValidationNanos, ReplayExecutionNanos: symbDiag.ReplayExecutionNanos,
 						HistoryMeasured: symbDiag.HistoryMeasured, HistoryHits: symbDiag.HistoryHits, HistoryTP: symbDiag.HistoryTP, HistoryFP: symbDiag.HistoryFP, HistoryFN: symbDiag.HistoryFN,
-						SchedulePairsMeasured: symbDiag.SchedulePairsMeasured, ScheduleTP: symbDiag.ScheduleTP, ScheduleFP: symbDiag.ScheduleFP, ScheduleFN: symbDiag.ScheduleFN,
+						CandidatePairsMeasured: symbDiag.CandidatePairsMeasured, CandidateTP: symbDiag.CandidateTP, CandidateFP: symbDiag.CandidateFP, CandidateFN: symbDiag.CandidateFN, SchedulePairsMeasured: symbDiag.SchedulePairsMeasured, ScheduleTP: symbDiag.ScheduleTP, ScheduleFP: symbDiag.ScheduleFP, ScheduleFN: symbDiag.ScheduleFN,
 						SymbGraphVariant: symbDiag.Variant, SymbPlanNanos: symbDiag.PlanNanos, SymbPreexecutionNanos: symbDiag.PreexecutionNanos,
 						SymbBranchCreateNanos: symbDiag.BranchCreateNanos, SymbVisibilityNanos: symbDiag.VisibilityNanos,
 						SymbSpecExecutionNanos: symbDiag.SpecExecutionNanos, SymbDeltaCaptureNanos: symbDiag.DeltaCaptureNanos,
@@ -2725,7 +2729,7 @@ func main() {
 						cumulativeVegetaPostMaxBatch = vegetaStats.PostMaxBatch
 					}
 					vegetaRec := Record{
-						SchemaVersion: 1, Dataset: *datasetLabel, Sample: sample, BlockNumber: block.BlockNumber, Strategy: "cosmos-wasmd-vegeta", Workers: *workers,
+						SchemaVersion: 1, Dataset: *datasetLabel, Sample: sample, BlockNumber: block.BlockNumber, Strategy: "cosmos-wasmd-vegeta", SerialCommitVersion: vegeta.app.LastCommitID().Version, SerialCommitHash: hex.EncodeToString(vegeta.app.LastCommitID().Hash), Workers: *workers,
 						MatchedSerialNanos: vegetaSerialNanos, HistoricalSerialNanos: serialNanos, StrategyTotalNanos: strategyNanos, PreConsensusNanos: vegetaStats.PreConsensusNanos, PostConsensusNanos: vegetaStats.PostConsensusNanos + canonicalFallbackNanos, PostIncludesCanonicalFallback: true, Transactions: len(block.Transactions),
 						ExecutionAttempts: vegetaStats.Attempts, Reexecutions: vegetaStats.Reexecutions, SerialEquivalent: vegetaEq, SerialReferenceScope: "vegeta-derived-serialization+historical-state-gate", ComputeMetric: cal.Metric, ComputeScale: *scale,
 						GoIterationsPerNano: *iterPerNs, CosmosSDKVersion: cosmosSDKVersion, WasmdVersion: wasmdVersion, IAVLCacheSize: benchmarkIAVLCacheSize, IAVLSyncPruning: benchmarkIAVLSyncPruning, EvaluatorSHA256: evaluatorSHA256, BaselineScope: vegetaScope, BlockSTMPreEstimate: false,

@@ -12,7 +12,8 @@ root = a.root.resolve()
 paths = [p for phase in ('timing', 'pairs') for p in sorted((root / phase).rglob('records.jsonl'))]
 if not paths:
     raise SystemExit(f'No records.jsonl files in {root}')
-for name in ('timing-samples.csv', 'timing-summary.csv'):
+phase = 'timing' if (root / 'timing').is_dir() else 'pairs'
+for name in (f'{phase}-samples.csv', f'{phase}-summary.csv'):
     if not (root / name).is_file():
         raise SystemExit(f'Missing {root / name}; experiment not complete?')
 output = root / 'records-compact.jsonl'

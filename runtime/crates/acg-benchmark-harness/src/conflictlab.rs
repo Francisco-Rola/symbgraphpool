@@ -207,7 +207,9 @@ impl BenchmarkWorkload for ConflictLabWorkload {
                 },
             )?;
             let decided =
-                apply_consensus_divergence(&predicted, &alternate, config.consensus_divergence)?;
+                apply_consensus_divergence(&predicted, &alternate, if config.divergence_measured_only {
+                    ConsensusDivergence::Identical
+                } else { config.consensus_divergence })?;
             next_transaction_id = next_transaction_id.saturating_add(
                 u64::try_from(config.transactions).map_err(|_| HarnessError::NumericOverflow)?,
             );
@@ -258,7 +260,9 @@ impl BenchmarkWorkload for ConflictLabWorkload {
                 },
             )?;
             let decided =
-                apply_consensus_divergence(&predicted, &alternate, config.consensus_divergence)?;
+                apply_consensus_divergence(&predicted, &alternate, if config.divergence_measured_only {
+                    ConsensusDivergence::Identical
+                } else { config.consensus_divergence })?;
             next_transaction_id = next_transaction_id.saturating_add(
                 u64::try_from(config.transactions).map_err(|_| HarnessError::NumericOverflow)?,
             );
@@ -650,6 +654,7 @@ struct ConflictLabConfig {
     parallelism_lanes: u64,
     postchange_warmup_blocks: usize,
     consensus_divergence: ConsensusDivergence,
+    divergence_measured_only: bool,
     simulation: SimulationConfig,
 }
 
@@ -705,6 +710,7 @@ impl ConflictLabConfig {
             "parallelism_lanes",
             "postchange_warmup_blocks",
             "consensus_divergence",
+            "divergence_measured_only",
             "consensus_cutoff_ms",
             "sim.admission_tps",
             "sim.block_interval_ms",
@@ -919,6 +925,7 @@ impl ConflictLabConfig {
             parallelism_lanes,
             postchange_warmup_blocks,
             consensus_divergence,
+            divergence_measured_only: parameter(&run.parameters, "divergence_measured_only", false)?,
             simulation: SimulationConfig {
                 admission_tps,
                 block_interval_ms,

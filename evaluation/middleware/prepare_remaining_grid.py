@@ -2,6 +2,7 @@
 """Prepare one original ConflictLab grid with an explicit seed count and worker count."""
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -27,6 +28,18 @@ if a.scope=='initial' and a.grid=='consensus-divergence':
     m['cases']=[c for c in m['cases'] if c['parameters']['complexity']=='mixed']
     if len(m['cases'])!=2: raise SystemExit('unexpected original divergence grid')
     d['experiment_id']+='-initial-slice'
+if a.grid=='consensus-divergence' and os.environ.get('MW_PAIRED_DIVERGENCE')=='1':
+    d['base_run']['parameters']['divergence_measured_only']='true'
+    d['matrix']['parameters']['consensus_cutoff_ms']=['25','50','100','250','300','500']
+    d['experiment_id']+='-common-history'
+if a.grid=='prediction-recovery' and os.environ.get('MW_PERSISTENT_FAULT')=='1':
+    m=d['matrix']; m['modes']=['static','cost-aware']
+    m['parameters']['postchange_warmup_blocks']=['0','1','4','8','19']
+    m['cases']=[c for c in m['cases'] if c['parameters'].get('prediction_fault_mode')=='hidden-key' and c['parameters'].get('prediction_fault_rate_bps')=='500']
+    if not m['cases']: raise SystemExit('persistent fault cases missing')
+    d['base_run']['parameters']['prediction_fault_duration_blocks']='9223372036854775807'
+    for c in m['cases']: c['parameters']['prediction_fault_duration_blocks']='9223372036854775807'
+    d['experiment_id']+='-persistent-control'
 materialized.write_text(json.dumps(d,indent=2)+'\n')
 manifest=a.out/'manifest.json'
 subprocess.run([sys.executable,str(ROOT/'tools/internal/generate-manifest-matrix.py'),str(materialized),str(manifest)],check=True)

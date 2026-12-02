@@ -1,0 +1,12 @@
+BEACON / Middleware revision
+- A–D: novelty vs SpecPool → matched native result-reuse comparison (expanded old Fig. 6). Same Wasmd engine, inputs and canonical validation; SpecPool is NOT a baseline for S1/S4.
+- A/B: omitted/reordered speculative writer → canonical validation argument + dedicated regression tests; range/delete/state cases and serial-equivalence checks.
+- C: benefit beyond caching → serial reuse, blind speculation, concrete discovery and frozen-feedback ablations; phase costs + transaction-complexity sweep explain when inference pays off.
+- C: LLM vs history/static analysis → history-only control, native entrypoint/storage-object/key accuracy and NFT audit. Shows value of profiles, not superiority of LLM over a full static analyzer (still open).
+- C: feedback benefit → persistent hidden-dependency control vs frozen learning planned; don't claim universal benefit. NativeMix/extra selector kept out of main evaluation.
+- D: old Fig. 5 worker anomaly → restore trace worker sweep, remove CDF; if pre-execution fits C, extra concurrency can increase replay without shrinking residual pre-time. Confirm with coverage/replay data (trace rerun pending).
+- D: graph/mempool scale → bounded indexed inference + differential tests and planning latency/RSS/edge counts up to 6144 (pending); batch planning, not live incremental maintenance.
+- D: arbitrary C → 300ms motivated by fast consensus, shorter/longer and serial-normalized windows; not measured live consensus latency.
+- D: candidate/final divergence → common warmup inputs, perturb only measured block; show readiness, reuse and modeled throughput (pending).
+- D: terminology/self-loops/bytecode/figures → clearer definitions, same-entrypoint tests, analysis scope and reproducible vector plots.
+- A/C/D: related work → replicated DBs, Vegeta, Fabric/XOX, Seer, Forerunner and SpecPool. Live consensus competition, full static/bytecode comparator and trace recovery remain open. Mock needs edits.
