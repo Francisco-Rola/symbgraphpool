@@ -48,3 +48,4 @@ mw-paper-primary-initial-compact.tar.gz
 /mw-*-compact.tar.gz
 /benchmark-results/
 /BEACON_native_mix_sensitivity.patch
+/BEACON_plots.patch
