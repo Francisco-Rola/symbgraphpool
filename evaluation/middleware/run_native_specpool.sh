@@ -113,6 +113,7 @@ printf 'conflictlab_only=%s\nconflictlab_lanes=%s\nconflictlab_work_iterations=%
 printf 'replay_diagnostics=%s\nhistory_diagnostics=%s\npair_modes=%s\npair_samples=%s\n' "${BEACON_REPLAY_DIAGNOSTICS:-0}" "${MW_HISTORY_DIAGNOSTICS:-0}" "${MW_PAIR_MODES:-contract-reuse symbolic}" "$PAIR_SAMPLES" >> "$OUT/design.txt"
 if [[ "$PAPER_EVAL_PROFILE" == paper && "${BEACON_REPLAY_DIAGNOSTICS:-0}" == 1 ]]; then echo 'Disable replay diagnostics for publication timing.' >&2; exit 2; fi
 if [[ "$PAPER_EVAL_PROFILE" == paper && "${BEACON_VERIFY_INDEXED_PREDICATES:-0}" == 1 ]]; then echo 'Disable indexed differential checks for paper timing.' >&2; exit 2; fi
+printf 'feedback_after_commit=%s\n' "${BEACON_FEEDBACK_AFTER_COMMIT:-0}" >> "$OUT/design.txt"
 printf 'full_baselines=%s\nwarehouse_hotness=%s\nskip_native_mix=%s\ngranularity=%s\ndiagnostics_only=%s\n' "$FULL_BASELINES" "$HOT_GRID" "$SKIP_MIX" "$GRANULARITY" "$DIAG_ONLY" >> "$OUT/design.txt"
 if [[ "${PREPARE_ONLY:-0}" == 1 ]]; then echo "Prepared inputs: $OUT"; exit 0; fi
 # Use one binary and one calibration, not separate builds per mode.

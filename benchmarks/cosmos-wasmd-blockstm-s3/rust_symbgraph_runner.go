@@ -71,6 +71,8 @@ type RustSymbGraphRunner struct {
 	fixedPlan          *rustPlanResponse
 	fixedPlanNanos     uint64
 	feedbackEnabled    bool
+	deferFeedback      bool
+	pendingFeedback    func(*RustSymbGraphDiagnostics) error
 	requireZeroReplay  bool
 	variantOverride    string
 	plannerMode        string
@@ -631,6 +633,9 @@ func buildReplayAttributions(finalTrackers []*accessTracker, causes [][]int, rep
 }
 
 func (r *RustSymbGraphRunner) Run(ctx context.Context, ms storetypes.MultiStore, txs [][]byte, deliverTx sdk.DeliverTxFunc) ([]*abci.ExecTxResult, error) {
+	if r.pendingFeedback != nil || (r.bridge != nil && r.bridge.feedbackPending) {
+		return nil, fmt.Errorf("previous block feedback must complete before planning")
+	}
 	if len(txs) != len(r.block.Transactions) {
 		return nil, fmt.Errorf("Rust SymbGraph block/tx mismatch: plan=%d runner=%d", len(r.block.Transactions), len(txs))
 	}
@@ -742,22 +747,30 @@ func (r *RustSymbGraphRunner) Run(ctx context.Context, ms storetypes.MultiStore,
 	}
 	diag.PreexecutionNanos = uint64(preexecutionElapsed.Nanoseconds())
 
-	var preObservations []rustPairObservation
-	var serialization []rustSerializationObservation
+	// Worker execution has joined. Reconciliation reads these transaction-local
+	// trackers but never mutates them; retain only metadata, not speculative stores.
+	var preTrackers []*accessTracker
 	if r.feedbackEnabled {
-		feedbackBuildStarted := time.Now()
-		preTrackers := make([]*accessTracker, len(receipts))
+		preTrackers = make([]*accessTracker, len(receipts))
 		for i := range receipts {
 			preTrackers[i] = receipts[i].store.tracker
 		}
+	}
+	var preObservations []rustPairObservation
+	var serialization []rustSerializationObservation
+	buildPre := func(d *RustSymbGraphDiagnostics) {
+		started := time.Now()
 		if r.options.Feedback == rustFeedbackProfile {
 			preObservations = rustProfileFeedbackObservations(preTrackers, plan, "pre_execution", func(_, _ int) bool { return true })
 		} else {
 			preObservations = rustPairObservations(preTrackers, "pre_execution", func(_, _ int) bool { return true })
 		}
 		serialization = rustSerializationFeedback(plan, completedAt)
-		diag.FeedbackPreBuildNanos = uint64(time.Since(feedbackBuildStarted).Nanoseconds())
-		diag.FeedbackBuildNanos += diag.FeedbackPreBuildNanos
+		d.FeedbackPreBuildNanos = uint64(time.Since(started).Nanoseconds())
+		d.FeedbackBuildNanos += d.FeedbackPreBuildNanos
+	}
+	if r.feedbackEnabled && !r.deferFeedback {
+		buildPre(&diag)
 	}
 
 	results, finalTrackers, replayed, causes, replayNanos, reconciliationElapsed, err := r.reconcile(ms, txs, receipts, deliverTx, &diag)
@@ -840,39 +853,57 @@ func (r *RustSymbGraphRunner) Run(ctx context.Context, ms storetypes.MultiStore,
 	}
 
 	if r.feedbackEnabled {
-		feedbackBuildStarted := time.Now()
-		var replayObservations []rustPairObservation
-		if replayCount != 0 {
-			if r.options.Feedback == rustFeedbackProfile {
-				replayObservations = rustProfileFeedbackObservations(finalTrackers, plan, "replay", func(i, j int) bool { return replayed[i] || replayed[j] })
-			} else {
-				replayObservations = rustPairObservations(finalTrackers, "replay", func(i, j int) bool { return replayed[i] || replayed[j] })
+		applyFeedback := func(d *RustSymbGraphDiagnostics) error {
+			if r.deferFeedback {
+				buildPre(d)
 			}
-		}
-		observations := append(preObservations, replayObservations...)
-		diag.FeedbackObservations = len(observations)
-		replayAttributions := buildReplayAttributions(finalTrackers, causes, replayNanos)
-		diag.FeedbackPostBuildNanos = uint64(time.Since(feedbackBuildStarted).Nanoseconds())
-		diag.FeedbackBuildNanos += diag.FeedbackPostBuildNanos
+			feedbackBuildStarted := time.Now()
+			var replayObservations []rustPairObservation
+			if replayCount != 0 {
+				if r.options.Feedback == rustFeedbackProfile {
+					replayObservations = rustProfileFeedbackObservations(finalTrackers, plan, "replay", func(i, j int) bool { return replayed[i] || replayed[j] })
+				} else {
+					replayObservations = rustPairObservations(finalTrackers, "replay", func(i, j int) bool { return replayed[i] || replayed[j] })
+				}
+			}
+			observations := append(preObservations, replayObservations...)
+			d.FeedbackObservations = len(observations)
+			replayAttributions := buildReplayAttributions(finalTrackers, causes, replayNanos)
+			d.FeedbackPostBuildNanos = uint64(time.Since(feedbackBuildStarted).Nanoseconds())
+			d.FeedbackBuildNanos += d.FeedbackPostBuildNanos
 
-		rustFeedbackStarted := time.Now()
-		feedback, err := r.bridge.Feedback(rustFeedbackRequest{
-			Epoch:              r.block.BlockNumber,
-			Observations:       observations,
-			ReplayAttributions: replayAttributions,
-			Serialization:      serialization,
-			Economics: rustEconomicsObservation{
-				SerialServiceNanos: r.serialServiceNanos,
-				PreConsensusNanos:  uint64((planningElapsed + preexecutionElapsed).Nanoseconds()),
-				PostConsensusNanos: uint64(reconciliationElapsed.Nanoseconds()),
-				TransactionCount:   len(txs),
-			},
-		})
-		diag.RustFeedbackNanos = uint64(time.Since(rustFeedbackStarted).Nanoseconds())
-		if err != nil {
+			rustFeedbackStarted := time.Now()
+			feedback, err := r.bridge.Feedback(rustFeedbackRequest{
+				Epoch:              r.block.BlockNumber,
+				Observations:       observations,
+				ReplayAttributions: replayAttributions,
+				Serialization:      serialization,
+				Economics: rustEconomicsObservation{
+					SerialServiceNanos: r.serialServiceNanos,
+					PreConsensusNanos:  uint64((planningElapsed + preexecutionElapsed).Nanoseconds()),
+					PostConsensusNanos: uint64(reconciliationElapsed.Nanoseconds()),
+					TransactionCount:   len(txs),
+				},
+			})
+			d.RustFeedbackNanos = uint64(time.Since(rustFeedbackStarted).Nanoseconds())
+			if err != nil {
+				return err
+			}
+			r.lastFeedback = feedback
+			return nil
+		}
+		if r.deferFeedback {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if r.bridge == nil {
+				return nil, fmt.Errorf("deferred feedback requires a bridge")
+			}
+			r.bridge.feedbackPending = true
+			r.pendingFeedback = applyFeedback
+		} else if err := applyFeedback(&diag); err != nil {
 			return nil, err
 		}
-		r.lastFeedback = feedback
 	} else {
 		r.lastFeedback = rustFeedbackResponse{}
 	}
@@ -889,4 +920,24 @@ func (r *RustSymbGraphRunner) Run(ctx context.Context, ms storetypes.MultiStore,
 	}
 	r.lastDiagnostics = diag
 	return results, ctx.Err()
+}
+
+// CompleteDeferredFeedback is called only after successful canonical commit.
+// The bridge has a single LastPlan; do not allow another plan until its update
+// finishes. A failed update is fatal to the run, not retried on mutated state.
+// There is no live candidate-selection task in this harness: measure the full
+// between-block delay instead of assuming overlap. A deployment can overlap
+// independent candidate selection, provided it joins before the next Plan.
+func (r *RustSymbGraphRunner) CompleteDeferredFeedback() (uint64, error) {
+	if r.pendingFeedback == nil || r.bridge == nil || !r.bridge.feedbackPending {
+		return 0, fmt.Errorf("no pending committed-block feedback")
+	}
+	job := r.pendingFeedback
+	r.pendingFeedback = nil
+	started := time.Now()
+	if err := job(&r.lastDiagnostics); err != nil {
+		return uint64(time.Since(started).Nanoseconds()), err
+	}
+	r.bridge.feedbackPending = false
+	return uint64(time.Since(started).Nanoseconds()), nil
 }

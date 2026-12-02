@@ -48,15 +48,36 @@ def summarize(rows, mode):
     groups=defaultdict(list)
     for (ds,w,s,b),r in rows.items(): groups[ds,w,s].append(r)
     for (ds,w,s),rs in sorted(groups.items()):
+        rs.sort(key=lambda r:r['block_number'])
         total=lambda f: sum(r.get(f,0) for r in rs)
         serial=sum(r.get('historical_serial_nanos',r['matched_serial_nanos']) for r in rs); pre=total('pre_consensus_nanos'); post=total('post_consensus_nanos'); tx=total('transactions')
         out=dict(dataset=ds,mode=mode,workers=w,sample=s,blocks=len(rs),transactions=tx,serial_ms=serial/1e6,pre_ms=pre/1e6,post_ms=post/1e6,total_ms=total('strategy_total_nanos')/1e6,planning_ms=total('symb_plan_nanos')/1e6,acquisition_ms=total('conflict_analysis_nanos')/1e6,feedback_ms=(total('symb_feedback_build_nanos')+total('symb_rust_feedback_nanos'))/1e6,validation_ms=total('validation_nanos')/1e6,replay_ms=total('replay_execution_nanos')/1e6,post_speedup=serial/post,reuse_fraction=total('reused_transactions')/tx,replays=total('reexecutions'),attempts=total('execution_attempts'),mean_dag_parallelism=statistics.mean(r.get('symb_dag_parallelism',0) for r in rs),mean_logical_edges=total('symb_logical_candidate_edges')/len(rs),mean_oracle_edges=total('symb_oracle_conflict_edges')/len(rs) if all(r.get('symb_oracle_measured', True) for r in rs) else None)
         out['oracle_ms']=total('symb_oracle_nanos')/1e6 if all(r.get('symb_oracle_measured', True) for r in rs) else None
         out['feedback_observations']=total('symb_feedback_observations') if all('symb_feedback_observations' in r for r in rs) else None
+        deferred=[r.get('symb_feedback_after_commit',False) for r in rs]
+        if any(deferred) and not all(deferred): raise ValueError('mixed feedback lifecycle')
+        after=[]
+        if all(deferred):
+            for r in rs:
+                duration=r['symb_feedback_after_commit_nanos']
+                phase=sum(r.get(k,0) for k in ('symb_feedback_build_nanos','symb_rust_feedback_nanos'))
+                if duration<=0 or duration<phase or r['symb_precommit_wall_nanos']+duration!=r['strategy_total_nanos']:
+                    raise ValueError('invalid post-commit feedback accounting')
+                if r['symb_feedback_pre_build_nanos']+r['symb_feedback_post_build_nanos']!=r.get('symb_feedback_build_nanos',0): raise ValueError('feedback split mismatch')
+                after.append(duration)
+        elif not (total('symb_feedback_build_nanos')+total('symb_rust_feedback_nanos')):
+            after=[0]*len(rs)
+        out['feedback_after_commit']=all(deferred)
+        out['after_commit_feedback_ms']=sum(after)/1e6 if after else None
         for label,window in [('0ms',lambda r:0),('100ms',lambda r:1e8),('300ms',lambda r:3e8),('1000ms',lambda r:1e9),('2000ms',lambda r:2e9),('025serial',lambda r:.25*r.get('historical_serial_nanos',r['matched_serial_nanos'])),('05serial',lambda r:.5*r.get('historical_serial_nanos',r['matched_serial_nanos'])),('1serial',lambda r:r.get('historical_serial_nanos',r['matched_serial_nanos']))]:
             tail=sum(r['post_consensus_nanos']+max(0,r.get('pre_consensus_nanos',0)-window(r)) for r in rs)
             out['tail_ms_'+label]=tail/1e6;out['tail_speedup_'+label]=serial/tail
             out['tail_feedback_ms_'+label]=(tail+total('symb_feedback_build_nanos')+total('symb_rust_feedback_nanos'))/1e6
+            # Existing columns retain their historical definitions. The new
+            # column charges the preceding update to the next window.
+            between=sum(r['post_consensus_nanos']+max(0,r.get('pre_consensus_nanos',0)+delay-window(r)) for r,delay in zip(rs,[0]+after[:-1])) if after else None
+            out['tail_between_blocks_ms_'+label]=between/1e6 if between is not None else None
+            out['tail_between_blocks_speedup_'+label]=serial/between if between else None
         candidate=[r.get('candidate_pairs_measured',False) for r in rs]
         if any(candidate) and not all(candidate): raise ValueError('partial candidate diagnostics')
         for k in ('candidate_tp','candidate_fp','candidate_fn'):

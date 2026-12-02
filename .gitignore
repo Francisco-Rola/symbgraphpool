@@ -62,3 +62,4 @@ mw-paper-primary-initial-compact.tar.gz
 /benchmark-results/
 /.venv-plots/
 /BEACON_tail_and_plot_revision.patch
+/BEACON_between_block_feedback.patch

@@ -31,6 +31,15 @@ class FeedbackTailTests(unittest.TestCase):
         for v in x.values(): np.testing.assert_array_equal(v,[41,2])
     def test_invalid_split(self):
         with self.assertRaises(ValueError):tail_models([1],[1],[1],1,[2])
+    def test_measured_after_commit_uses_wall_time_and_prior_block(self):
+        x=tail_models([100,100,100],[2,2,2],[10,20,30],105,[4,5,6],[12,24,35])
+        np.testing.assert_array_equal(x['between_blocks'],[2,9,21])
+        self.assertNotIn('between_blocks',tail_models([100],[2],[10],105,[4]))
+    def test_measured_after_commit_rejects_short_duration(self):
+        with self.assertRaises(ValueError):tail_models([100],[2],[10],105,[4],[9])
+    def test_measured_after_commit_no_feedback(self):
+        x=tail_models([70,120],[2,2],[0,0],100,[0,0],[0,0])
+        np.testing.assert_array_equal(x['between_blocks'],[2,22])
     def test_hot_sweep(self):
         old=list(configs([1024,2048,6144]));new=list(configs([1024,2048,6144],6144))
         self.assertEqual([x['n'] for x in old if x['workload']=='mw-hot'],[1024])

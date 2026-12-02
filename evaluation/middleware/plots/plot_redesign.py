@@ -22,8 +22,9 @@ MW = [f'miniwarehouse-hot-{n}' for n in [0,2500,5000,7500,9000,9900]]
 DIVS = ['identical','reorder-5pct','reorder-20pct','tail-5pct','tail-20pct','tail-reorder-10pct']
 DIV_LABELS = ['Identical','Reverse 5%','Reverse 20%','Replace 5%','Replace 20%','Both 10%']
 WINDOWS = list(range(0,301,25)) + [500,750,1000]
-# All times are elapsed nanoseconds. Moving feedback is a counterfactual, not a measured runtime mode.
-def tail_models(P,R,F,C,pre_build=None):
+# All times are elapsed nanoseconds. Legacy next-window accounting is projected;
+# between_blocks uses the measured duration of feedback after canonical commit.
+def tail_models(P,R,F,C,pre_build=None,after_commit=None):
     P,R,F=np.asarray(P,float),np.asarray(R,float),np.asarray(F,float)
     C=np.asarray(C,float)
     if np.any(F<0): raise ValueError('Negative feedback')
@@ -34,12 +35,20 @@ def tail_models(P,R,F,C,pre_build=None):
     if np.any(pre_build<0) or np.any(pre_build>F): raise ValueError('Invalid feedback split')
     prior=np.r_[0.,F[:-1]]  # one feedback update per preceding block; reset for every independent sample
     base=R+np.maximum(0,P-C)
-    return {'sync':R+F-pre_build+np.maximum(0,P-(C-pre_build)),
+    models={'sync':R+F-pre_build+np.maximum(0,P-(C-pre_build)),
             'conservative':base+F,
             'offpath':base,
             'next_budget':R+np.maximum(0,P-(C-prior))}
+    if after_commit is not None:
+        after_commit=np.asarray(after_commit,float)
+        if after_commit.shape!=F.shape or np.any(~np.isfinite(after_commit)) or np.any(after_commit<F):
+            raise ValueError('Invalid between-block feedback duration')
+        # No measured independent candidate-selection time in this evaluator.
+        # Charge the entire previous update against the next window, not P.
+        models['between_blocks']=R+np.maximum(0,P-(C-np.r_[0.,after_commit[:-1]]))
+    return models
 
-TAIL_LABELS={'sync':'Synchronous','conservative':'All feedback after ordering','offpath':'Feedback off path (projected)','next_budget':'Next-window budget (projected)'}
+TAIL_LABELS={'sync':'Synchronous','conservative':'All feedback after ordering','offpath':'Feedback off path (projected)','next_budget':'Next-window budget (projected)','between_blocks':'Between-block feedback (modeled tail)'}
 
 
 def load_archive(path):
@@ -113,21 +122,36 @@ class Plots:
                 Fpre=v('symb_feedback_pre_build_nanos'); Fpost=v('symb_feedback_post_build_nanos')+v('symb_rust_feedback_nanos')
                 if not np.allclose(Fpre+Fpost,F,rtol=0,atol=0): raise ValueError('Feedback timers do not reconcile')
             else: Fpre=None
+            deferred=q['symb_feedback_after_commit'].fillna(False).astype(bool).to_numpy() if 'symb_feedback_after_commit' in q else np.zeros(len(q),dtype=bool)
+            if deferred.any() and not deferred.all(): raise ValueError('Mixed feedback lifecycle within a sample')
+            if deferred.any():
+                for name in ['symb_feedback_after_commit_nanos','symb_precommit_wall_nanos','symb_commit_nanos']:
+                    if name not in q or q[name].isna().any(): raise ValueError('Missing post-commit timing: '+name)
+                after=v('symb_feedback_after_commit_nanos')
+                if np.any(after<=0) or np.any(v('symb_precommit_wall_nanos')+after!=T): raise ValueError('Post-commit elapsed accounting mismatch')
+                if Fpre is None: raise ValueError('Missing feedback phase split')
+            else:
+                # Non-feedback controls use a zero delay; synchronous BEACON is
+                # never silently treated as a measured between-block executor.
+                after=np.zeros_like(F) if not np.any(F) else None
+            row['feedback_after_commit']=bool(deferred.all())
+            row['after_commit_feedback_ms']=after.sum()/1e6 if after is not None else np.nan
             row['feedback_split_measured']=bool(split_available or not np.any(F))
             row['pre_feedback_ms']=float(np.sum(Fpre)/1e6) if Fpre is not None else (0. if not np.any(F) else np.nan)
             row['post_feedback_ms']=float(np.sum(F-Fpre)/1e6) if Fpre is not None else (0. if not np.any(F) else np.nan)
             for C in WINDOWS:
-                models=tail_models(P,R,F,C*1e6,Fpre)
+                models=tail_models(P,R,F,C*1e6,Fpre,after)
                 for name,tail in models.items():
                     row[f'tail_{name}_x_{C}']=S.sum()/tail.sum()
                     row[f'tail_{name}_pct_{C}']=100*tail.sum()/S.sum()
-                row[f'tail_x_{C}']=row[f'tail_offpath_x_{C}']
+                row[f'tail_x_{C}']=row.get(f'tail_between_blocks_x_{C}',row[f'tail_offpath_x_{C}'])
                 row[f'tail_feedback_x_{C}']=row[f'tail_conservative_x_{C}']
                 row[f'covered_{C}']=100*np.mean(P<=C*1e6)
-            for a in [.25,.5,1.]:
-                for name,tail in tail_models(P,R,F,a*S,Fpre).items():
+                if after is not None: row[f'covered_between_blocks_{C}']=100*np.mean(P+np.r_[0.,after[:-1]]<=C*1e6)
+            for a in np.arange(0,1.51,.125):
+                for name,tail in tail_models(P,R,F,a*S,Fpre,after).items():
                     row[f'normalized_{name}_pct_{a:g}']=100*tail.sum()/S.sum()
-                row[f'normalized_tail_pct_{a:g}']=row[f'normalized_conservative_pct_{a:g}']
+                row[f'normalized_tail_pct_{a:g}']=row.get(f'normalized_between_blocks_pct_{a:g}',row[f'normalized_conservative_pct_{a:g}'])
             rows.append(row)
         df=pd.DataFrame(rows);df.to_csv(self.out/f'{stage}-per-sample.csv',index=False)
         return df,raw
@@ -135,7 +159,10 @@ class Plots:
         d,r=self.native_samples('contention')
         # Fig. 6: only Tail. The primary panel never substitutes a hypothetical implementation.
         split_ok=bool(d.feedback_split_measured.all())
-        primary='sync' if split_ok else 'conservative'
+        symbolic=d[d['mode']=='symbolic']
+        if symbolic.feedback_after_commit.any() and not symbolic.feedback_after_commit.all(): raise ValueError('Mixed synchronous and between-block BEACON samples')
+        measured_between=bool(symbolic.feedback_after_commit.all())
+        primary='between_blocks' if measured_between else ('sync' if split_ok else 'conservative')
         self.primary_model=primary
         def contention_figure(model,name):
             fig,axs=plt.subplots(1,2,figsize=(7.1,2.55))
@@ -157,11 +184,11 @@ class Plots:
         for ds in MW+CL:
             for mode in MODES:
                 q=d[(d.dataset==ds)&(d['mode']==mode)&(d.workers==4)]
-                for model in ['sync','conservative','offpath','next_budget']:
+                for model in ['sync','conservative','offpath','next_budget']+(['between_blocks'] if measured_between else []):
                     v=q[f'tail_{model}_x_300'].values
                     summary.append(dict(dataset=ds,mode=mode,model=model,split_measured=q.feedback_split_measured.all(),median=np.median(v),mean=np.mean(v),minimum=min(v),maximum=max(v)))
         pd.DataFrame(summary).to_csv(self.out/'tail-accounting-300ms.csv',index=False)
-        (self.out/'tail-accounting.txt').write_text('Primary: '+primary+'\nSynchronous split measured: '+str(split_ok)+'\nOff-path and next-window are counterfactual models, not measured commit latencies. All measured feedback remains in elapsed time.\n')
+        (self.out/'tail-accounting.txt').write_text('Primary: '+primary+'\nSynchronous split measured: '+str(split_ok)+'\nBetween-block lifecycle measured: '+str(measured_between)+'\nAll curves model execution overlap, not live consensus. In the between-block model the preceding measured post-commit feedback reduces the next budget (zero assumed overlap with selection). Off-path and legacy next-window remain projections; synchronous alternatives are counterfactual for deferred samples. All measured feedback remains in elapsed time.\n')
         # Separate elapsed view: unlike Tail it still distinguishes two reuse systems after overlap saturates.
         fig,axs=plt.subplots(1,2,figsize=(7.1,2.1),layout='constrained')
         for ax,ds,labels,title in [(axs[0],MW,['0','25','50','75','90','99'],'(a) MiniWarehouse'),(axs[1],CL,['384','96','24','6','1'],'(b) ConflictLab')]:
@@ -185,15 +212,25 @@ class Plots:
         # Short absolute windows show when preparation finishes and the tail saturates.
         # Linear residual-time scale avoids huge ratios from sub-ms denominators.
         windows=list(range(0,301,25))
-        for model,name in [(primary,'window-native'),('next_budget','window-next-window-projected'),('offpath','window-offpath-projected')]:
-            fig,axs=plt.subplots(1,2,figsize=(7.1,2.0),sharey=True,layout='constrained')
-            ymax=0.
-            for ax,ds in zip(axs,[CL[2],MW[0]]):
-                for m in ['contract-reuse','symbolic']:
+        # One axis; colour identifies workload, line style identifies system.
+        cases=[(CL[2],'CL-24','#0072B2','o'),(MW[0],'MW-U','#009E73','s'),(MW[-2],'MW-H','#D55E00','^')]
+        def window_figure(model,name,normalized=False):
+            fig,ax=plt.subplots(figsize=(3.32,2.38),layout='constrained')
+            xs=np.arange(0,1.51,.125) if normalized else windows
+            for ds,label,col,marker in cases:
+                for m,ls in [('contract-reuse','--'),('symbolic','-')]:
                     a=d[(d.dataset==ds)&(d['mode']==m)&(d.workers==4)].sort_values('sample')
-                    v=np.stack([a[f'tail_{model}_pct_{w}'].values for w in windows]);ymax=max(ymax,float(v.max()));self.err(ax,windows,v,**self.line_style(m))
-                ax.set(xlabel='Ordering window (ms)',title='CL-24' if ds==CL[2] else 'MW-U',xlim=(0,300),xticks=[0,50,100,150,200,250,300]);ax.axvspan(250,300,color='#CCCCCC',alpha=.25);ax.grid(axis='y',alpha=.2)
-            axs[0].set_ylim(0,ymax*1.08);axs[0].set_ylabel('Tail (% of serial time)');axs[1].legend(frameon=False);self.save(fig,name)
+                    keys=[f'normalized_{model}_pct_{w:g}' if normalized else f'tail_{model}_pct_{w}' for w in xs]
+                    v=np.stack([a[key].values for key in keys]);self.err(ax,xs,v,color=col,marker=marker,linestyle=ls,label=f'{label} / {LABELS[m]}',markevery=2,linewidth=1.2)
+            ax.set(xlabel='Ordering window / serial time' if normalized else 'Ordering window (ms)',ylabel='Tail (% of serial time)',ylim=(0,None),xlim=(0,max(xs)))
+            ax.set_xticks([0,.25,.5,.75,1,1.25,1.5] if normalized else [0,50,100,150,200,250,300]);ax.grid(axis='y',alpha=.2)
+            if not normalized: ax.axvspan(250,300,color='#CCCCCC',alpha=.18,zorder=0)
+            ax.legend(frameon=False,loc='lower center',bbox_to_anchor=(.5,1.01),ncol=2,fontsize=6.9,handlelength=1.9,columnspacing=.8)
+            self.save(fig,name)
+        for model,name in [(primary,'window-native'),('next_budget','window-next-window-projected'),('offpath','window-offpath-projected')]:
+            window_figure(model,name)
+        window_figure(primary,'window-normalized',normalized=True)
+        if not measured_between: window_figure('next_budget','window-normalized-next-window-projected',normalized=True)
         d[d.dataset.isin([CL[2],MW[0],MW[-2]])].to_csv(self.out/'window-per-sample.csv',index=False)
         diag=self.csv('contention','pairs-samples.csv');diag.to_csv(self.out/'ordering-prediction-samples.csv',index=False)
     def ceiling(self):
@@ -260,15 +297,17 @@ class Plots:
         f['reuse_pct']=100*f['execution.reused_results']/f['execution.decided_transactions'];f['ready_pct']=100*f['consensus.receipts_ready_by_cutoff']/f['consensus.candidate_transactions'];f['tail_ms']=f['consensus.post_consensus_nanos']/1e6
         f.to_csv(self.out/'divergence-per-sample.csv',index=False)
         # Fixed 300 ms cutoff, same categories in both panels. Full sweep stays in the CSV.
-        fig,axs=plt.subplots(1,2,figsize=(7.1,2.35),sharey=True)
-        fig.subplots_adjust(left=.16,right=.98,bottom=.18,top=.77,wspace=.23);x=np.arange(len(DIVS))
-        labels=DIV_LABELS
-        for ax,metric,title in zip(axs,['reuse_pct','tail_ms'],['(a) Reused results','(b) Residual execution']):
+        # Vertically stacked panels fit one column and share the categories.
+        fig,axs=plt.subplots(2,1,figsize=(3.32,3.00),sharex=True,layout='constrained');x=np.arange(len(DIVS))
+        labels=['Same','Reverse\n5%','Reverse\n20%','Replace\n5%','Replace\n20%','Both\n10%']
+        for ax,metric,title in zip(axs,['reuse_pct','tail_ms'],['(a) Reused results (%)','(b) Residual execution (ms)']):
             for j,(contention,col) in enumerate([('25pct','#0072B2'),('75pct','#999999')]):
                 a=f[(f['param.consensus_cutoff_ms']==300)&(f['param.contention']==contention)].pivot(index='param.consensus_divergence',columns='metadata.seed',values=metric).reindex(DIVS)
-                med,e=self.stats(a.values);ax.barh(x+(j-.5)*.34,med,.30,color=col,label=contention[:-3]+'% contention',xerr=e if self.samples>1 else None,error_kw={'elinewidth':.65,'capsize':2,'ecolor':'#333333'})
-            ax.set(yticks=x,yticklabels=labels,title=title,xlabel='Reuse (%)' if metric=='reuse_pct' else 'Post-order time (ms)',xlim=(0,105) if metric=='reuse_pct' else (0,None));ax.grid(axis='x',alpha=.2);ax.tick_params(axis='y',labelsize=8,length=0)
-        axs[0].invert_yaxis();handles,legend_labels=axs[0].get_legend_handles_labels();fig.legend(handles,legend_labels,frameon=False,loc='upper center',bbox_to_anchor=(.5,1.01),ncol=2);self.save(fig,'divergence-reuse-performance')
+                med,e=self.stats(a.values);ax.bar(x+(j-.5)*.34,med,.30,color=col,label=contention[:-3]+'% contention',yerr=e if self.samples>1 else None,error_kw={'elinewidth':.65,'capsize':2,'ecolor':'#333333'})
+            ax.set(ylabel='Reuse (%)' if metric=='reuse_pct' else 'Post-order (ms)',ylim=(0,105) if metric=='reuse_pct' else (0,None));ax.grid(axis='y',alpha=.2)
+            ax.set_title(title,loc='left',fontsize=8)
+        axs[1].set(xticks=x,xticklabels=labels);axs[1].tick_params(axis='x',labelsize=6.9,length=0);axs[0].legend(frameon=False,loc='lower center',bbox_to_anchor=(.5,1.15),ncol=2,fontsize=7.2)
+        self.save(fig,'divergence-reuse-performance')
     def supporting(self):
         c=self.csv('controls','timing-samples.csv');rows=[]
         for ds in CL+ [MW[0],MW[-2]]:
@@ -276,7 +315,17 @@ class Plots:
             for m in ['serial-reuse','no-prediction','concrete-discovery','no-feedback','symbolic']:
                 q=c[(c.dataset==ds)&(c['mode']==m)&(c.workers==4)];v=base/self.matrix(c,'total_ms',m,[ds]).values
                 rows.append(dict(dataset=ds,mode=m,median_speedup=np.median(v),mean_speedup=np.mean(v),min_speedup=np.min(v),max_speedup=np.max(v),replay_pct=100*q.replays.sum()/q.transactions.sum()))
-        pd.DataFrame(rows).to_csv(self.out/'acquisition-table.csv',index=False)
+        data=pd.DataFrame(rows);data.to_csv(self.out/'acquisition-table.csv',index=False)
+        # Optional visual alternative to the compact acquisition table. Keep the
+        # same five workloads and all table controls; no favorable-case selection.
+        ds=[CL[-1],CL[-2],CL[0],MW[0],MW[-2]];x=np.arange(len(ds));fig,axs=plt.subplots(2,1,figsize=(3.32,2.65),sharex=True,layout='constrained')
+        for j,(mode,label,col) in enumerate([('serial-reuse','Serial reuse','#999999'),('no-prediction','Blind speculation','#D55E00'),('concrete-discovery','Concrete discovery','#009E73'),('symbolic','BEACON','#0072B2')]):
+            q=data[data['mode']==mode].set_index('dataset').loc[ds];v=q.median_speedup.to_numpy();err=np.stack([v-q.min_speedup,v*0+q.max_speedup-v]);axs[0].bar(x+(j-1.5)*.19,v,.17,color=col,label=label,yerr=err if self.samples>1 else None,error_kw={'elinewidth':.6,'capsize':1.5});
+        for j,(mode,col) in enumerate([('no-prediction','#D55E00'),('symbolic','#0072B2')]):
+            q=data[data['mode']==mode].set_index('dataset').loc[ds];axs[1].bar(x+(j-.5)*.32,q.replay_pct,.29,color=col)
+        axs[0].axhline(1,ls=':',color='#333333',lw=.8);axs[0].set_ylabel('Elapsed speedup (×)');axs[0].legend(frameon=False,ncol=2,loc='lower center',bbox_to_anchor=(.5,1),fontsize=6.9);axs[1].set(ylabel='Replayed (%)',ylim=(0,105),xticks=x,xticklabels=['CL-1','CL-6','CL-384','MW-U','MW-H']);axs[1].text(.98,.96,'Blind / BEACON',transform=axs[1].transAxes,ha='right',va='top',fontsize=6.9)
+        for ax in axs:ax.grid(axis='y',alpha=.2)
+        self.save(fig,'acquisition-controls')
         for stage in ['recovery','granularity','compaction']:
             self.flat(stage).to_csv(self.out/f'{stage}-all.csv',index=False)
         # Persistent fault experiment: measured-block replay fraction, not a time series from a single run.

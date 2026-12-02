@@ -441,9 +441,10 @@ func buildRustPlanRequest(block ExecutionBlock, estimatedCosts []uint32, profile
 }
 
 type RustSymbGraphBridge struct {
-	history  middlewareHistoryPredictor
-	ffi      rustSchedulerFFI
-	profiles map[rustSymbolicProfileKey]struct{}
+	feedbackPending bool // Only the owning evaluator goroutine may access this bridge.
+	history         middlewareHistoryPredictor
+	ffi             rustSchedulerFFI
+	profiles        map[rustSymbolicProfileKey]struct{}
 }
 
 func NewRustSymbGraphBridge(repoRoot, symbolicDir string) (*RustSymbGraphBridge, error) {
@@ -482,6 +483,9 @@ func (b *RustSymbGraphBridge) Plan(block ExecutionBlock, estimatedCosts []uint32
 func (b *RustSymbGraphBridge) planWithFeedbackPairs(block ExecutionBlock, estimatedCosts []uint32, needPairs bool) (rustPlanResponse, error) {
 	if b == nil || b.ffi == nil {
 		return rustPlanResponse{}, fmt.Errorf("Rust SymbGraph bridge is closed")
+	}
+	if b.feedbackPending {
+		return rustPlanResponse{}, fmt.Errorf("previous block feedback pending")
 	}
 	buildStarted := time.Now()
 	request, err := buildRustPlanRequest(block, estimatedCosts, b.profiles)

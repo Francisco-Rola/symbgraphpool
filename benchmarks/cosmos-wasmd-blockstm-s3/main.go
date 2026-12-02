@@ -266,6 +266,10 @@ type Record struct {
 	SymbDeltaCaptureNanos                 uint64                `json:"symb_delta_capture_nanos,omitempty"`
 	SymbMVCCPublishNanos                  uint64                `json:"symb_mvcc_publish_nanos,omitempty"`
 	SymbFeedbackBuildNanos                uint64                `json:"symb_feedback_build_nanos,omitempty"`
+	SymbFeedbackAfterCommit               bool                  `json:"symb_feedback_after_commit"`
+	SymbFeedbackAfterCommitNanos          uint64                `json:"symb_feedback_after_commit_nanos"`
+	SymbPrecommitWallNanos                uint64                `json:"symb_precommit_wall_nanos"`
+	SymbCommitNanos                       uint64                `json:"symb_commit_nanos"`
 	SymbFeedbackPreBuildNanos             uint64                `json:"symb_feedback_pre_build_nanos"`
 	SymbFeedbackPostBuildNanos            uint64                `json:"symb_feedback_post_build_nanos"`
 	SymbReconciliationNanos               uint64                `json:"symb_reconciliation_nanos,omitempty"`
@@ -2526,6 +2530,7 @@ func main() {
 						symbRunner.feedbackEnabled = false
 						symbRunner.variantOverride = selectedMode + "+" + rustRunnerOptions.Variant()
 					}
+					symbRunner.deferFeedback = symbRunner.feedbackEnabled && os.Getenv("BEACON_FEEDBACK_AFTER_COMMIT") == "1"
 					_, e = symbRunner.Run(context.Background(), symbBlockCtx.MultiStore(), txBytes(block), func(_ []byte, _ sdk.Tx, ms storetypes.MultiStore, idx int, _ map[string]any) *abci.ExecTxResult {
 						ctx := symbBlockCtx.WithMultiStore(ms).WithEventManager(sdk.NewEventManager()).WithGasMeter(storetypes.NewInfiniteGasMeter())
 						tx := block.Transactions[idx]
@@ -2542,12 +2547,23 @@ func main() {
 						middlewareSelector.observe(selectedMode, len(block.Transactions), uint64(symbWall.Nanoseconds()))
 						symbWall = time.Since(symbStart)
 					}
+					precommitWall := uint64(symbWall.Nanoseconds())
+					commitStarted := time.Now()
 					if e := commitFinalizeState(symb.app); e != nil {
 						panic(e)
 					}
+					commitNanos := uint64(time.Since(commitStarted).Nanoseconds())
 					symbEq := commitIDsEqual(serialCommitID, symb.app.LastCommitID())
 					if !symbEq {
 						panic(fmt.Sprintf("symbgraph-rust state mismatch sample=%d block=%d", sample, block.BlockNumber))
+					}
+					var afterCommitNanos uint64
+					if symbRunner.deferFeedback {
+						afterCommitNanos, e = symbRunner.CompleteDeferredFeedback()
+						if e != nil {
+							panic(e)
+						}
+						symbWall += time.Duration(afterCommitNanos) // preserve full elapsed accounting, excluding common commit
 					}
 					symbStats := symbRunner.LastStats()
 					symbDiag := symbRunner.LastDiagnostics()
@@ -2568,6 +2584,7 @@ func main() {
 						SymbBranchCreateNanos: symbDiag.BranchCreateNanos, SymbVisibilityNanos: symbDiag.VisibilityNanos,
 						SymbSpecExecutionNanos: symbDiag.SpecExecutionNanos, SymbDeltaCaptureNanos: symbDiag.DeltaCaptureNanos,
 						SymbMVCCPublishNanos: symbDiag.MVCCPublishNanos, SymbFeedbackBuildNanos: symbDiag.FeedbackBuildNanos,
+						SymbFeedbackAfterCommit: symbRunner.deferFeedback, SymbFeedbackAfterCommitNanos: afterCommitNanos, SymbPrecommitWallNanos: precommitWall, SymbCommitNanos: commitNanos,
 						SymbFeedbackPreBuildNanos: symbDiag.FeedbackPreBuildNanos, SymbFeedbackPostBuildNanos: symbDiag.FeedbackPostBuildNanos,
 						SymbReconciliationNanos: symbDiag.ReconciliationNanos, SymbValidationNanos: symbDiag.ValidationNanos,
 						SymbReplayExecutionNanos: symbDiag.ReplayExecutionNanos, SymbRustFeedbackNanos: symbDiag.RustFeedbackNanos,
