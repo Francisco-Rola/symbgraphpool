@@ -70,3 +70,4 @@ mw-paper-primary-initial-compact.tar.gz
 /mw-*-upload.tar.gz
 /benchmark-results/
 /.venv-plots/
+/BEACON_shuffled_ablation.patch

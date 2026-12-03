@@ -6,6 +6,7 @@ import argparse
 import base64
 import hashlib
 import json
+import random
 import shutil
 from pathlib import Path
 
@@ -28,6 +29,7 @@ def main() -> None:
     ap.add_argument("--work-iterations", type=int, default=786_432)
     ap.add_argument("--storage-rounds", type=int, default=3)
     ap.add_argument("--multi-resource", action="store_true", help="accuracy-only mix: credit, counter, approve across 8 keys each")
+    ap.add_argument("--shuffle-seed", type=int, default=None, help="shuffle balanced lane slots independently per block")
     ap.add_argument("--payload-bytes", type=int, default=512)
     ap.add_argument("--amount", type=int, default=1)
     ap.add_argument("--tag", default="conflictlab-native")
@@ -43,6 +45,8 @@ def main() -> None:
 
     if args.multi_resource and (args.transactions % 24 or args.lanes != 24):
         raise SystemExit("multi-resource requires 24 lanes and transactions divisible by 24")
+    if args.shuffle_seed is not None and (args.multi_resource or args.transactions % args.lanes):
+        raise SystemExit("shuffling requires a balanced credit-only workload")
     out = args.output_dir
     out.mkdir(parents=True, exist_ok=True)
     sym = out / "symbolic"
@@ -83,14 +87,19 @@ def main() -> None:
             "payload_bytes": args.payload_bytes,
         },
     }
+    if args.shuffle_seed is not None:
+        manifest["controlled_parallelism"]["shuffle_seed"] = args.shuffle_seed
+        manifest["controlled_parallelism"]["lane_order"] = "shuffled"
     (out / "execution-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 
     with (out / "execution-plan.jsonl").open("w") as f:
         for boff in range(args.blocks):
             block = boff + 1
             txs = []
-            for i in range(args.transactions):
-                lane = i % args.lanes
+            slots = [i % args.lanes for i in range(args.transactions)]
+            if args.shuffle_seed is not None:
+                random.Random(f"{args.shuffle_seed}:{block}").shuffle(slots)
+            for i, lane in enumerate(slots):
                 sender = senders[i]
                 msg = {"credit": {"account": accounts[lane], "amount": str(args.amount), "work_iterations": args.work_iterations, "storage_rounds": args.storage_rounds, "payload": payload}}
                 if args.multi_resource:
@@ -134,6 +143,8 @@ def main() -> None:
         "work_iterations": args.work_iterations, "storage_rounds": args.storage_rounds,
         "compute_source": "real ConflictLab deterministic_work in Wasm; evaluator synthetic compute must be zero",
     }
+    if args.shuffle_seed is not None:
+        meta.update(lane_order="shuffled", shuffle_seed=args.shuffle_seed)
     (out / "workload.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
     print(f"generated {dataset}: blocks={args.blocks} tx/block={args.transactions} lanes={args.lanes}")
 

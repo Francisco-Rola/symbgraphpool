@@ -56,6 +56,8 @@ MULTI_RESOURCE="${MW_CL_MULTI_RESOURCE:-0}"
 NATIVE_DIVERGENCE="${MW_NATIVE_DIVERGENCE:-0}"
 if [[ "$MULTI_RESOURCE" == 1 && "$DIAG_ONLY" != 1 ]]; then echo "Multi-resource is accuracy-only" >&2; exit 2; fi
 if [[ "$NATIVE_DIVERGENCE" == 1 && ( "$MULTI_RESOURCE" != 0 || "$DIAG_ONLY" != 0 ) ]]; then echo "Invalid divergence configuration" >&2; exit 2; fi
+CL_SHUFFLE_SEED="${MW_CL_SHUFFLE_SEED:-}"
+if [[ -n "$CL_SHUFFLE_SEED" && ( ! "$CL_SHUFFLE_SEED" =~ ^[0-9]+$ || "$MULTI_RESOURCE" != 0 || "$NATIVE_DIVERGENCE" != 0 ) ]]; then echo "Invalid shuffled ConflictLab configuration" >&2; exit 2; fi
 CL_STORAGE_ROUNDS="${MW_CL_STORAGE_ROUNDS:-3}"
 [[ "$CL_STORAGE_ROUNDS" =~ ^[0-9]+$ ]] || { echo "Invalid storage rounds" >&2; exit 2; }
 [[ "$CONFLICTLAB_ONLY" =~ ^[01]$ && "$NATIVE_MIX_ONLY" =~ ^[01]$ ]] || { echo 'Workload selectors must be 0 or 1' >&2; exit 2; }
@@ -73,12 +75,17 @@ if [[ "$NATIVE_MIX_ONLY" != 1 ]]; then
 for lanes in $(printf '%s\n' "${cl_lanes[@]}" | awk -v n="$TX" '$1<=n&&!seen[$1]++'); do
  for work in $(printf '%s\n' "${cl_work[@]}" | awk '!seen[$1]++'); do
   tag="conflictlab-lanes-$lanes"
+  shuffle_args=()
+  if [[ -n "$CL_SHUFFLE_SEED" && "$lanes" -gt 1 && "$lanes" -lt "$TX" ]]; then
+   shuffle_args=(--shuffle-seed "$CL_SHUFFLE_SEED")
+  fi
   name="$tag"
-  if [[ ${#cl_work[@]} -gt 1 || ( "$work" != 131072 && "${MW_CL_CANONICAL_NAME:-1}" != 1 ) ]]; then name="$tag-work-$work"; fi
+  if [[ ${#shuffle_args[@]} -gt 0 ]]; then name="$name-shuffled"; fi
+  if [[ ${#cl_work[@]} -gt 1 || ( "$work" != 131072 && "${MW_CL_CANONICAL_NAME:-1}" != 1 ) ]]; then name="$name-work-$work"; fi
   DATASETS+=("$name")
   # Keep the generator tag constant across compute intensities so tx hashes,
   # accounts, senders, storage operations and profiles do not change.
-  python3 evaluation/workloads/generate_conflictlab.py --output-dir "$OUT/inputs/$name" --blocks "$BLOCKS" --transactions "$TX" --lanes "$lanes" --work-iterations "$work" --storage-rounds "$CL_STORAGE_ROUNDS" --tag "$tag"
+  python3 evaluation/workloads/generate_conflictlab.py --output-dir "$OUT/inputs/$name" --blocks "$BLOCKS" --transactions "$TX" --lanes "$lanes" --work-iterations "$work" --storage-rounds "$CL_STORAGE_ROUNDS" --tag "$tag" "${shuffle_args[@]}"
  done
 done
 if [[ "$MULTI_RESOURCE" == 1 ]]; then
@@ -122,6 +129,7 @@ printf 'blocks=%s\ntransactions=%s\nsamples=%s\nworkers=%s\nmodes=%s\ntiming_ora
 printf 'disable_indexed_predicates=%s\nverify_indexed_predicates=%s\n' "${BEACON_DISABLE_INDEXED_PREDICATES:-0}" "${BEACON_VERIFY_INDEXED_PREDICATES:-0}" >> "$OUT/design.txt"
 printf 'native_mix_only=%s\nnative_mix_profile_variant=%s\nnative_mix_grid=%s\n' "$NATIVE_MIX_ONLY" "$PROFILE_VARIANT" "$MIX_GRID" >> "$OUT/design.txt"
 printf 'conflictlab_only=%s\nconflictlab_lanes=%s\nconflictlab_work_iterations=%s\nconflictlab_storage_rounds=%s\n' "$CONFLICTLAB_ONLY" "$CL_LANES" "$CL_WORK" "$CL_STORAGE_ROUNDS" >> "$OUT/design.txt"
+if [[ -n "$CL_SHUFFLE_SEED" ]]; then printf 'conflictlab_shuffle_seed=%s\n' "$CL_SHUFFLE_SEED" >> "$OUT/design.txt"; fi
 printf 'replay_diagnostics=%s\nhistory_diagnostics=%s\npair_modes=%s\npair_samples=%s\n' "${BEACON_REPLAY_DIAGNOSTICS:-0}" "${MW_HISTORY_DIAGNOSTICS:-0}" "${MW_PAIR_MODES:-contract-reuse symbolic}" "$PAIR_SAMPLES" >> "$OUT/design.txt"
 if [[ "$PAPER_EVAL_PROFILE" == paper && "${BEACON_REPLAY_DIAGNOSTICS:-0}" == 1 ]]; then echo 'Disable replay diagnostics for publication timing.' >&2; exit 2; fi
 if [[ "$PAPER_EVAL_PROFILE" == paper && "${BEACON_VERIFY_INDEXED_PREDICATES:-0}" == 1 ]]; then echo 'Disable indexed differential checks for paper timing.' >&2; exit 2; fi
